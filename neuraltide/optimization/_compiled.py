@@ -52,7 +52,8 @@ class _CompiledCore:
             передаёт батч-подстановку (_make_vectorized_x0_substitute), т.к.
             x0-подстановка должна выполняться внутри графа ядра.
 
-    После build() доступны два tf.function (обычные, без jit_compile):
+    После build() доступны два tf.function (по умолчанию без jit_compile;
+        при jit_compile=True оба компилируются XLA):
         eval_core(phi, init_pop..., init_syn...) -> (loss, comps, residual)
         grad_core(phi, init_pop..., init_syn...) -> (loss, grad, comps, residual)
 
@@ -74,6 +75,7 @@ class _CompiledCore:
         x0_substitute=None,
         chunk_length: int | None = None,
         chunk_grad: str = "checkpointed",
+        jit_compile: bool = False,
     ):
         self.network = network
         self.parameter_space = parameter_space
@@ -85,6 +87,7 @@ class _CompiledCore:
         self.x0_substitute = x0_substitute
         self.chunk_length = chunk_length
         self.chunk_grad = chunk_grad
+        self.jit_compile = bool(jit_compile)
         self.eval_core = None
         self.grad_core = None
 
@@ -174,5 +177,9 @@ class _CompiledCore:
             del tape
             return loss, grad, comps, residual
 
-        self.eval_core = tf.function(_eval_fn)
-        self.grad_core = tf.function(_grad_fn)
+        self.eval_core = tf.function(
+            _eval_fn, jit_compile=self.jit_compile
+        )
+        self.grad_core = tf.function(
+            _grad_fn, jit_compile=self.jit_compile
+        )

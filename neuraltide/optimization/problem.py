@@ -393,6 +393,7 @@ class CalibrationProblem:
         grad_mode: str = "assign",
         held_out: Sequence[Experiment] | None = None,
         compiled: bool = False,
+        jit_compile: bool = False,
         chunk_length: int | None = None,
         chunk_grad: str = "checkpointed",
     ):
@@ -431,6 +432,7 @@ class CalibrationProblem:
         self.grad_mode = grad_mode
         self.held_out: list[Experiment] = list(held_out or [])
         self.compiled = bool(compiled)
+        self.jit_compile = bool(jit_compile)
         self.chunk_length = chunk_length
         self.chunk_grad = chunk_grad
         # Кэш compiled-ядер: ключ (experiment, id(objective), id(t),
@@ -591,6 +593,7 @@ class CalibrationProblem:
             id(inputs),
             self.chunk_length,
             self.chunk_grad,
+            self.jit_compile,
         )
         core = self._core_cache.get(key)
         if core is None:
@@ -604,6 +607,7 @@ class CalibrationProblem:
                 grad_mode=self.grad_mode,
                 chunk_length=self.chunk_length,
                 chunk_grad=self.chunk_grad,
+                jit_compile=self.jit_compile,
             )
             core.build()
             self._core_cache[key] = core
