@@ -377,10 +377,14 @@ class _JointNetworkRHS:
         # Инициализация синаптических токов для динамических популяций
         syn_I: dict[str, TensorType] = {}
         syn_g: dict[str, TensorType] = {}
+        # Pre-block NMDA conductance (mS/cm^2), used by populations that
+        # average B(V) over their own P(V) instead of B(<V>).
+        syn_nmda: dict[str, TensorType] = {}
         for name in graph.dynamic_population_names:
             n = graph._populations[name].n_units
             syn_I[name] = tf.zeros([batch, n], dtype=dtype)
             syn_g[name] = tf.zeros([batch, n], dtype=dtype)
+            syn_nmda[name] = tf.zeros([batch, n], dtype=dtype)
 
         # Кэширование firing_rates и observables для каждой популяции
         cached_rates: dict[str, TensorType] = {}
@@ -412,12 +416,20 @@ class _JointNetworkRHS:
             current_dict = entry.model.compute_current(syn_state, pre_rate, post_v)
             syn_I[entry.tgt] = syn_I[entry.tgt] + current_dict["I_syn"]
             syn_g[entry.tgt] = syn_g[entry.tgt] + current_dict["g_syn"]
+            if "g_nmda" in current_dict:
+                syn_nmda[entry.tgt] = (
+                    syn_nmda[entry.tgt] + current_dict["g_nmda"]
+                )
 
         # Производные популяций по суммарному синаптическому входу
         dpop_flat: StateList = []
         for name, pop, _ in graph._pop_info_cache:
             pop_state = pop_states_dict[name]
-            total_syn = {"I_syn": syn_I[name], "g_syn": syn_g[name]}
+            total_syn = {
+            "I_syn": syn_I[name],
+            "g_syn": syn_g[name],
+            "g_nmda": syn_nmda[name],
+        }
             dpop = pop.derivatives(pop_state, total_syn)
             dpop_flat.extend(dpop)
 
@@ -494,10 +506,12 @@ def _step_fn(
     # Инициализация синаптических токов для динамических популяций
     syn_I: dict[str, TensorType] = {}
     syn_g: dict[str, TensorType] = {}
+    syn_nmda: dict[str, TensorType] = {}
     for name in graph.dynamic_population_names:
         n = graph._populations[name].n_units
         syn_I[name] = tf.zeros([batch, n], dtype=dtype)
         syn_g[name] = tf.zeros([batch, n], dtype=dtype)
+        syn_nmda[name] = tf.zeros([batch, n], dtype=dtype)
 
     # Кэширование firing_rates и observables для каждой популяции (T1)
     # Вычисляем один раз, а не на каждый синапс
@@ -535,6 +549,10 @@ def _step_fn(
 
         syn_I[entry.tgt] = syn_I[entry.tgt] + current_dict["I_syn"]
         syn_g[entry.tgt] = syn_g[entry.tgt] + current_dict["g_syn"]
+        if "g_nmda" in current_dict:
+            syn_nmda[entry.tgt] = (
+                syn_nmda[entry.tgt] + current_dict["g_nmda"]
+            )
         syn_states_dict[syn_name] = new_syn_state
 
     # Интегрирование популяций
@@ -543,7 +561,11 @@ def _step_fn(
     for name, pop, n in graph._pop_info_cache:
         pop_state = pop_states_dict[name]
 
-        total_syn = {"I_syn": syn_I[name], "g_syn": syn_g[name]}
+        total_syn = {
+            "I_syn": syn_I[name],
+            "g_syn": syn_g[name],
+            "g_nmda": syn_nmda[name],
+        }
         new_pop_state, local_err = integrator.step(pop, pop_state, total_syn)
         new_pop_states_list.extend(new_pop_state)
         # local_err интеграторов — [1] (конвенция RK); аккумулятор скалярный.

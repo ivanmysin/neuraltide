@@ -183,6 +183,51 @@ class TestNMDADerivatives:
             assert diff < 0.1, f"State {i}: Euler diff {diff:.4f} should be small"
 
 
+class TestNMDASharedGate:
+    """Shared pre-block NMDA conductance for FP populations."""
+
+    def _make(self, n_pre=4):
+        return NMDASynapse(
+            n_pre=n_pre,
+            n_post=1,
+            dt=0.5,
+            shared_gsyn=True,
+            params={
+                "gsyn_max_nmda": {"value": 0.5, "trainable": True,
+                                  "min": 0.0, "max": 100.0},
+                "tau1_nmda": 2.0,
+                "tau2_nmda": 50.0,
+                "Mgb": 1.0 / 3.57,
+                "av_nmda": 0.062,
+                "pconn_nmda": 1.0,
+                "e_r_nmda": 0.0,
+                "v_ref": 0.0,
+            },
+        )
+
+    def test_shared_gsyn_is_scalar(self):
+        syn = self._make()
+        assert syn.gsyn_max_nmda.shape == (1, 1)
+        assert syn.gsyn_max_nmda.trainable
+
+    def test_g_nmda_is_pre_block(self):
+        syn = self._make()
+        state = syn.get_initial_state()
+        pre = tf.constant([[5.0, 5.0, 5.0, 5.0]], dtype=tf.float32)
+        post_low = tf.constant([[-60.0]], dtype=tf.float32)
+        post_high = tf.constant([[-45.0]], dtype=tf.float32)
+        cur_low, _ = syn.forward(pre, post_low, state, 0.5)
+        cur_high, _ = syn.forward(pre, post_high, state, 0.5)
+        assert cur_low["g_nmda"].shape == (1, 1)
+        # Pre-block conductance does not depend on post-synaptic voltage;
+        # the Mg-blocked conductance does.
+        np.testing.assert_allclose(
+            cur_low["g_nmda"].numpy(), cur_high["g_nmda"].numpy(),
+            rtol=0.0, atol=0.0,
+        )
+        assert float(cur_high["g_syn"][0, 0]) > float(cur_low["g_syn"][0, 0])
+
+
 class TestStaticSynapseDerivatives:
     """Tests for StaticSynapse derivatives method."""
 

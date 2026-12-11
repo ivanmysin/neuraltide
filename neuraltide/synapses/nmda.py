@@ -2,7 +2,11 @@ import tensorflow as tf
 
 import neuraltide
 import neuraltide.config
-from neuraltide.core.base import SynapseModel
+from neuraltide.core.base import (
+    SynapseModel,
+    _make_minmax_constraint,
+    _parse_param_spec,
+)
 from neuraltide.core.types import StateList, TensorType, cast_if_needed
 
 
@@ -20,7 +24,19 @@ class NMDASynapse(SynapseModel):
         mg_block = 1 / (1 + Mgb * exp(-av*(post_v - v_ref)))
     """
 
-    def __init__(self, n_pre: int, n_post: int, dt: float, params: dict, **kwargs):
+    def __init__(
+        self,
+        n_pre: int,
+        n_post: int,
+        dt: float,
+        params: dict,
+        shared_gsyn: bool = False,
+        **kwargs,
+    ):
+        # shared_gsyn=True keeps gsyn_max_nmda as a scalar [1, 1] that
+        # broadcasts over all (pre, post) pairs.  This is the right
+        # parameterization for one input group feeding one FP population.
+        self._shared_gsyn = bool(shared_gsyn)
         super().__init__(n_pre=n_pre, n_post=n_post, dt=dt, **kwargs)
 
         self.gsyn_max_nmda = self._make_param(params, "gsyn_max_nmda")
@@ -36,6 +52,30 @@ class NMDASynapse(SynapseModel):
             tf.TensorShape([n_pre, n_post]),
             tf.TensorShape([n_pre, n_post]),
         ]
+
+    def _make_param(self, params: dict, name: str) -> tf.Variable:
+        """Shared gsyn_max_nmda as [1, 1]; other params use the base rules."""
+        if name == "gsyn_max_nmda" and getattr(self, "_shared_gsyn", False):
+            raw, train, lo, hi = _parse_param_spec(
+                params, name, f"SynapseModel '{self.name}'"
+            )
+            value = tf.constant(raw, dtype=neuraltide.config.get_dtype())
+            if value.shape.num_elements() != 1:
+                raise ValueError(
+                    f"SynapseModel '{self.name}': shared_gsyn=True requires "
+                    f"a scalar gsyn_max_nmda, got shape {value.shape}."
+                )
+            constraint = _make_minmax_constraint(lo, hi) if train else None
+            fill = tf.fill([1, 1], tf.reshape(value, []))
+            return self.add_weight(
+                shape=(1, 1),
+                initializer=tf.keras.initializers.Constant(fill.numpy()),
+                trainable=train,
+                constraint=constraint,
+                dtype=neuraltide.config.get_dtype(),
+                name=name,
+            )
+        return super()._make_param(params, name)
 
     def get_initial_state(self, batch_size: int = 1) -> StateList:
         dtype = neuraltide.config.get_dtype()
@@ -79,8 +119,14 @@ class NMDASynapse(SynapseModel):
         I_pair = g_eff * (e_r_nmda - post_v)
         I_syn = tf.reduce_sum(I_pair, axis=-2)  # [B, n_post]
         g_syn = tf.reduce_sum(g_eff, axis=-2)
+        # Pre-block conductance: the FP population applies B(V) itself,
+        # averaged over its own P(V), instead of using B(<V>).
+        g_nmda = tf.reduce_sum(gsyn_max_nmda * gnmda_new, axis=-2)
 
-        return ({"I_syn": I_syn, "g_syn": g_syn}, [gnmda_new, dgnmda_new])
+        return (
+            {"I_syn": I_syn, "g_syn": g_syn, "g_nmda": g_nmda},
+            [gnmda_new, dgnmda_new],
+        )
 
     def derivatives(
         self,
@@ -150,8 +196,9 @@ class NMDASynapse(SynapseModel):
         I_pair = g_eff * (e_r_nmda - post_v)
         I_syn = tf.reduce_sum(I_pair, axis=-2)  # [B, n_post]
         g_syn = tf.reduce_sum(g_eff, axis=-2)
+        g_nmda = tf.reduce_sum(gsyn_max_nmda * gnmda, axis=-2)
 
-        return {"I_syn": I_syn, "g_syn": g_syn}
+        return {"I_syn": I_syn, "g_syn": g_syn, "g_nmda": g_nmda}
 
     def adjoint_derivatives(
         self,

@@ -8,6 +8,7 @@ import neuraltide.config
 from neuraltide.core.network import NetworkGraph, NetworkRNN
 from neuraltide.integrators import EulerIntegrator
 from neuraltide.populations.brunel_fp import BrunelFokkerPlanck
+from neuraltide.synapses import NMDASynapse
 
 
 @pytest.fixture(autouse=True)
@@ -237,6 +238,59 @@ class TestBrunelFokkerPlanck:
         assert dP.shape == (1, 100)
         assert dp_r.shape == (1, 1)
         assert dbuf.shape == (1, 4)
+
+    def test_nmda_block_and_drift(self, brunel_params):
+        """B(V) is the canonical Mg block; g_nmda depolarises the drift."""
+        pop = BrunelFokkerPlanck(dt=0.5, params=brunel_params, grid_size=100)
+        b = pop.nmda_block(
+            tf.constant([[-60.0, -45.0]], dtype=tf.float64)
+        ).numpy()[0]
+        assert 0.07 < b[0] < 0.09
+        assert 0.16 < b[1] < 0.19
+        v = tf.constant([[-55.0]], dtype=tf.float64)
+        i_syn = tf.zeros([1, 1], dtype=tf.float64)
+        a0 = pop.drift(v, i_syn)
+        a1 = pop.drift(v, i_syn, tf.constant([[0.01]], dtype=tf.float64))
+        assert float(a1[0, 0]) > float(a0[0, 0])
+
+    def test_network_nmda_input_increases_rate(self, brunel_params):
+        """The graph aggregates g_nmda and the FP rate responds to it."""
+        params = {
+            **brunel_params,
+            "I_inj": {"value": 1.0, "trainable": False},
+        }
+        T = 1000
+        t_seq = tf.constant(
+            np.arange(0, T, 0.5, dtype=np.float64)[None, :, None]
+        )
+
+        def run(gsyn_nmda: float) -> float:
+            pop = BrunelFokkerPlanck(dt=0.5, params=params, grid_size=100)
+            graph = NetworkGraph(dt=0.5)
+            graph.declare_input("theta", n_units=1)
+            graph.add_population("fp", pop)
+            syn = NMDASynapse(
+                n_pre=1, n_post=1, dt=0.5, shared_gsyn=True,
+                params={
+                    "gsyn_max_nmda": {"value": gsyn_nmda, "trainable": False},
+                    "tau1_nmda": 2.0,
+                    "tau2_nmda": 50.0,
+                    "Mgb": 1.0 / 3.57,
+                    "av_nmda": 0.062,
+                    "pconn_nmda": 1.0,
+                    "e_r_nmda": 0.0,
+                    "v_ref": 0.0,
+                },
+            )
+            graph.add_synapse("theta->fp", syn, src="theta", tgt="fp")
+            network = NetworkRNN(graph, EulerIntegrator())
+            inputs = graph.pack_inputs(
+                {"theta": tf.ones([1, t_seq.shape[1], 1], dtype=tf.float64) * 5.0}
+            )
+            out = network(t_seq, inputs=inputs)
+            return float(tf.reduce_mean(out.firing_rates["fp"]))
+
+        assert run(0.5) > run(0.0)
 
     def test_network_smoke(self, brunel_params):
         """Прогон через NetworkRNN: firing_rates [1, T, 1], значения конечны."""

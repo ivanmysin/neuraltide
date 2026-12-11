@@ -278,7 +278,14 @@ mg_block = 1 / (1 + Mgb * exp(-av*(post_v - v_ref)))
 # Синаптический ток:
 I_syn = gsyn_max_nmda * gnmda_new * mg_block * (e_r - post_v)
 g_syn = gsyn_max_nmda * gnmda_new * mg_block
+# ПРЕ-блочная проводимость (для FP-популяций):
+g_nmda = gsyn_max_nmda * gnmda_new
 ```
+
+`g_nmda` возвращается в словаре `forward()`/`compute_current()`.
+`NetworkRNN` агрегирует его в `total_synaptic_input["g_nmda"]`;
+`BrunelFokkerPlanck` использует его, чтобы усреднить `B(V)` по своему
+`P(V)`, а не считать блок при `<V>`.
 
 ### Конструктор
 
@@ -288,9 +295,15 @@ NMDASynapse(
     n_post: int,
     dt: float,
     params: dict,
+    shared_gsyn: bool = False,
     **kwargs
 )
 ```
+
+`shared_gsyn=True` хранит `gsyn_max_nmda` как скаляр `[1, 1]` и
+broadcast'ит его на все пары `(pre, post)` — удобно для одной входной
+группы, проецирующейся на одну FP-популяцию. В абсолютном
+физиологическом фрейме `gsyn_max_nmda` задаётся в мС/см², `e_r` — в мВ.
 
 ### Параметры (params)
 

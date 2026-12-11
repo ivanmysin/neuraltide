@@ -83,7 +83,15 @@ class BrunelFokkerPlanck(FokkerPlanckPopulation):
         )
     """
 
-    _DEFAULTS = {"I_inj": 0.0, "sigma_I": 0.30}
+    _DEFAULTS = {
+        "I_inj": 0.0,
+        "sigma_I": 0.30,
+        # NMDA voltage dependence (Mg block).  Defaults are the canonical
+        # Jahr-Stevens values; g_nmda itself arrives through the graph.
+        "E_NMDA": 0.0,
+        "Mg": 1.0,
+        "gamma_Mg": 0.062,
+    }
 
     def __init__(
         self,
@@ -128,6 +136,9 @@ class BrunelFokkerPlanck(FokkerPlanckPopulation):
         self.tau_rp = self._make_param(self._params, "tau_rp")
         self.I_inj = self._make_param(self._params, "I_inj")
         self.sigma_I = self._make_param(self._params, "sigma_I")
+        self.E_NMDA = self._make_param(self._params, "E_NMDA")
+        self.Mg = self._make_param(self._params, "Mg")
+        self.gamma_Mg = self._make_param(self._params, "gamma_Mg")
 
         # Сброс совпадает с нижней границей сетки. Если V_reset
         # trainable, индекс всё равно фиксируется: сетка строится по
@@ -174,17 +185,28 @@ class BrunelFokkerPlanck(FokkerPlanckPopulation):
     # Физиология
     # ------------------------------------------------------------------ #
 
-    def drift(self, v_grid: TensorType, i_syn: TensorType) -> TensorType:
-        """d V/dt (мВ/мс) как функция V и суммарного синаптического тока.
+    def nmda_block(self, v_grid: TensorType) -> TensorType:
+        """B(V) = 1 / (1 + (Mg/3.57) exp(−γ V)) — Mg²⁺-блок (V в мВ)."""
+        dtype = neuraltide.config.get_dtype()
+        mg = tf.cast(self.Mg[0], dtype)
+        gamma = tf.cast(self.gamma_Mg[0], dtype)
+        return 1.0 / (1.0 + (mg / 3.57) * tf.exp(-gamma * v_grid))
 
-        Это точка расширения для потенциал-зависимых проводимостей
-        (например, NMDA с Mg-блоком): подкласс переопределяет метод и
-        добавляет член g(V)·(E_rev − V) к дрейфу. Сетка V — абсолютная,
-        поэтому B(V) можно вычислять напрямую.
+    def drift(
+        self,
+        v_grid: TensorType,
+        i_syn: TensorType,
+        g_nmda: TensorType | None = None,
+    ) -> TensorType:
+        """d V/dt (мВ/мс) как функция V и синаптических входов.
 
         Args:
             v_grid: [1, grid_size] — потенциалы сетки, мВ.
-            i_syn:  [B, 1] — суммарный синаптический ток, мкА/см².
+            i_syn:  [B, 1] — суммарный синаптический ток AMPA/GABA,
+                    мкА/см² (посчитан синапсами при v_mean).
+            g_nmda: [B, 1] — пре-блочная NMDA-проводимость, мС/см².
+                    Если задана, Mg-блок B(V) усредняется по P(V) внутри
+                    FP-решателя, а не вычисляется при <V>.
 
         Returns:
             [B, grid_size] — дрейф a(V), мВ/мс.
@@ -195,7 +217,13 @@ class BrunelFokkerPlanck(FokkerPlanckPopulation):
         e_l = tf.cast(self.E_L[0], dtype)
         i_inj = tf.cast(self.I_inj[0], dtype)
         i_syn = tf.cast(i_syn, dtype)
-        return (-g_l * (v_grid - e_l) + i_inj + i_syn) / c_m
+        a = (-g_l * (v_grid - e_l) + i_inj + i_syn) / c_m
+        if g_nmda is not None:
+            g_nmda = tf.cast(g_nmda, dtype)
+            e_nmda = tf.cast(self.E_NMDA[0], dtype)
+            b = self.nmda_block(v_grid)
+            a = a + g_nmda * b * (e_nmda - v_grid) / c_m
+        return a
 
     def diffusion(self) -> TensorType:
         """D = σ_I² / (2 C_m²), мВ²/мс."""
@@ -252,12 +280,15 @@ class BrunelFokkerPlanck(FokkerPlanckPopulation):
     ) -> StateList:
         P, p_r, nu_buf = state
         I_syn = total_synaptic_input["I_syn"]
+        g_nmda = total_synaptic_input.get("g_nmda")
 
         dtype = neuraltide.config.get_dtype()
         dV = tf.constant(self.dV, dtype=dtype)
         dt = tf.constant(self.dt, dtype=dtype)
         d = self.diffusion()
-        a = self.drift(self._v_grid, I_syn)
+        if g_nmda is None:
+            g_nmda = tf.zeros([tf.shape(P)[0], 1], dtype=dtype)
+        a = self.drift(self._v_grid, I_syn, g_nmda)
 
         low, diag, up = self._operator_diagonals(a, d)
         batch = tf.shape(P)[0]
@@ -383,6 +414,24 @@ class BrunelFokkerPlanck(FokkerPlanckPopulation):
                 "trainable": self.sigma_I.trainable,
                 "constraint": self._constraint_name(self.sigma_I),
                 "units": "uA/cm^2",
+            },
+            "E_NMDA": {
+                "shape": (1,),
+                "trainable": self.E_NMDA.trainable,
+                "constraint": self._constraint_name(self.E_NMDA),
+                "units": "mV",
+            },
+            "Mg": {
+                "shape": (1,),
+                "trainable": self.Mg.trainable,
+                "constraint": self._constraint_name(self.Mg),
+                "units": "mM",
+            },
+            "gamma_Mg": {
+                "shape": (1,),
+                "trainable": self.gamma_Mg.trainable,
+                "constraint": self._constraint_name(self.gamma_Mg),
+                "units": "1/mV",
             },
         }
 
