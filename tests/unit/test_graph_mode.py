@@ -181,15 +181,16 @@ def _build_brunel() -> NetworkRNN:
     pop = BrunelFokkerPlanck(
         dt=DT,
         params={
-            "tau_m": 20.0,
-            "v_theta": 20.0,
-            "v_reset": 10.0,
+            "C_m": 1.0,
+            "g_L": 0.1,
+            "E_L": -60.0,
+            "V_th": -45.0,
+            "V_reset": -60.0,
             "tau_rp": 2.0,
-            "mu_0": 20.0,
-            "sigma_ext": 2.0,
+            "I_inj": 1.5,
+            "sigma_I": 0.30,
         },
         grid_size=150,
-        v_min=-80.0,
     )
     graph = NetworkGraph(dt=DT)
     graph.add_population("brunel", pop)

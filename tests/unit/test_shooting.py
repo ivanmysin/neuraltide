@@ -265,15 +265,16 @@ class TestBrunelRefusal:
         pop = BrunelFokkerPlanck(
             dt=0.5,
             params={
-                "tau_m": {"value": 20.0, "trainable": False},
-                "v_theta": {"value": 20.0, "trainable": False},
-                "v_reset": {"value": 10.0, "trainable": False},
+                "C_m": {"value": 1.0, "trainable": False},
+                "g_L": {"value": 0.1, "trainable": False},
+                "E_L": {"value": -60.0, "trainable": False},
+                "V_th": {"value": -45.0, "trainable": False},
+                "V_reset": {"value": -60.0, "trainable": False},
                 "tau_rp": {"value": 2.0, "trainable": False},
-                "mu_0": {"value": 18.0, "trainable": False},
-                "sigma_ext": {"value": 3.0, "trainable": False},
+                "I_inj": {"value": 1.5, "trainable": False},
+                "sigma_I": {"value": 0.30, "trainable": False},
             },
             grid_size=64,
-            v_min=-80.0,
             name="brunel",
         )
         graph = NetworkGraph(dt=0.5)

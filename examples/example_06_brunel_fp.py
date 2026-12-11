@@ -17,31 +17,41 @@ import tensorflow as tf
 from scipy.integrate import quad
 from scipy.special import erfcx
 
+import neuraltide.config
 from neuraltide.integrators import EulerIntegrator
 from neuraltide.populations.brunel_fp import BrunelFokkerPlanck
 from neuraltide.utils import seed_everything
 
 seed_everything(42)
+neuraltide.config.set_dtype(tf.float64)
 
 dt = 0.5
 T = 1500
 
-# Параметры Brunel (2000): τ=20 мс, θ=20 мВ, V_r=10 мВ, τ_rp=2 мс.
-# Режим у порога: μ0=18 мВ, σ=3 мВ.
-tau, tau_rp, mu_0, sigma_ext = 20.0, 2.0, 18.0, 3.0
+# Канонические физиологические параметры LIF (абсолютный фрейм, мВ):
+# C_m=1 мкФ/см², g_L=0.1 мС/см² (τ=10 мс), E_L=V_reset=−60 мВ,
+# V_th=−45 мВ, τ_rp=2 мс, I_inj=1.5 мкА/см², σ_I=0.30 мкА/см².
+c_m, g_l = 1.0, 0.1
+e_l, v_th, v_reset = -60.0, -45.0, -60.0
+tau, tau_rp = c_m / g_l, 2.0
+i_inj, sigma_i = 1.5, 0.30
+D = sigma_i**2 / (2.0 * c_m**2)
+sigma_v = np.sqrt(2.0 * D * tau)  # параметр шума в формуле Брюнеля
+mu_0 = e_l + i_inj / g_l
 
 pop = BrunelFokkerPlanck(
     dt=dt,
     params={
-        "tau_m": {"value": tau, "trainable": False},
-        "v_theta": {"value": 20.0, "trainable": False},
-        "v_reset": {"value": 10.0, "trainable": False},
+        "C_m": {"value": c_m, "trainable": False},
+        "g_L": {"value": g_l, "trainable": False},
+        "E_L": {"value": e_l, "trainable": False},
+        "V_th": {"value": v_th, "trainable": False},
+        "V_reset": {"value": v_reset, "trainable": False},
         "tau_rp": {"value": tau_rp, "trainable": False},
-        "mu_0": {"value": mu_0, "trainable": False},
-        "sigma_ext": {"value": sigma_ext, "trainable": False},
+        "I_inj": {"value": i_inj, "trainable": False},
+        "sigma_I": {"value": sigma_i, "trainable": False},
     },
     grid_size=250,
-    v_min=-80.0,
 )
 
 integrator = EulerIntegrator()
@@ -62,8 +72,8 @@ rate_hist = np.array(rate_hist)
 mass_hist = np.array(mass_hist)
 
 # Аналитическая стационарная частота (уравнения (20)-(21) Brunel 2000)
-y_r = (10.0 - mu_0) / sigma_ext
-y_th = (20.0 - mu_0) / sigma_ext
+y_r = (v_reset - mu_0) / sigma_v
+y_th = (v_th - mu_0) / sigma_v
 integral, _ = quad(lambda u: erfcx(-u), y_r, y_th, epsabs=1e-12)
 nu_ref = 1000.0 / (tau_rp + tau * np.sqrt(np.pi) * integral)
 nu_sim = np.mean(rate_hist[-400:])
@@ -104,8 +114,8 @@ axes[1].set_title("Сохранение полной вероятности")
 axes[1].grid(True, alpha=0.3)
 
 fig.suptitle(
-    f"Brunel-FokkerPlanck: μ0 = {mu_0:.1f} мВ, σ = {sigma_ext:.1f} мВ, "
-    f"θ = 20 мВ, V_r = 10 мВ",
+    f"Brunel-FokkerPlanck: μ = {mu_0:.1f} мВ, σ_V = {sigma_v:.2f} мВ, "
+    f"V_th = {v_th:.0f} мВ, V_reset = {v_reset:.0f} мВ",
     fontsize=13,
 )
 plt.tight_layout()

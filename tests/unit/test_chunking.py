@@ -88,15 +88,16 @@ def build_brunel():
     pop = BrunelFokkerPlanck(
         dt=DT,
         params={
-            "tau_m": 20.0,
-            "v_theta": 20.0,
-            "v_reset": 10.0,
+            "C_m": 1.0,
+            "g_L": 0.1,
+            "E_L": -60.0,
+            "V_th": -45.0,
+            "V_reset": -60.0,
             "tau_rp": 2.0,
-            "mu_0": 20.0,
-            "sigma_ext": 2.0,
+            "I_inj": 1.5,
+            "sigma_I": 0.30,
         },
         grid_size=120,
-        v_min=-80.0,
     )
     graph = NetworkGraph(dt=DT)
     graph.add_population("brunel", pop)
@@ -700,19 +701,20 @@ class TestChunkedX0AndLosses:
 
     def test_brunel_fp_chunked_gradient(self):
         """BrunelFokkerPlanck + chunk_length: градиент (по trainable
-        mu_0) == целый прогон."""
+        I_inj) == целый прогон."""
         pop = BrunelFokkerPlanck(
             dt=DT,
             params={
-                "tau_m": 20.0,
-                "v_theta": 20.0,
-                "v_reset": 10.0,
+                "C_m": 1.0,
+                "g_L": 0.1,
+                "E_L": -60.0,
+                "V_th": -45.0,
+                "V_reset": -60.0,
                 "tau_rp": 2.0,
-                "mu_0": {"value": 20.0, "trainable": True, "min": 0.0, "max": 40.0},
-                "sigma_ext": 2.0,
+                "I_inj": {"value": 1.5, "trainable": True, "min": 0.0, "max": 4.0},
+                "sigma_I": 0.30,
             },
             grid_size=100,
-            v_min=-80.0,
         )
         graph = NetworkGraph(dt=DT)
         graph.add_population("brunel", pop)

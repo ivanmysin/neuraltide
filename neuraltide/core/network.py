@@ -926,10 +926,12 @@ class NetworkRNN(tf.keras.layers.Layer):
 
         all_rates = {}
         for name in self._graph.dynamic_population_names:
-            idx = self._pop_state_offsets[name]
-            stacked_r = all_pop_stacked[idx]
+            start, count = self.pop_state_offsets[name]
+            stacked_state = [
+                all_pop_stacked[start + k] for k in range(count)
+            ]
             pop = self._graph._populations[name]
-            rate = pop.get_firing_rate([stacked_r])
+            rate = pop.get_firing_rate(stacked_state)
             all_rates[name] = tf.transpose(rate, [1, 0, 2])
 
         stability_loss = self._stability_penalty_weight * tf.reduce_mean(
