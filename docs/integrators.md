@@ -241,8 +241,9 @@ split-режиме ROS2 делает substepping внутри популяций
   в обоих режимах — solver захватывает `network.integration_mode` и
   дифференцирует ровно тот шаг, который сделан в прямом прогоне;
 - `InputPopulation` внутри полного scan не поддержан (в обоих режимах) — внешние входы объявляются через `NetworkGraph.declare_input()`;
-- `BrunelFokkerPlanck` интегрируется в split-режиме Euler/Heun (ν-буфер
-  задержки точен для Эйлера); network-wide режим для неё не предназначен.
+- `BrunelFokkerPlanck` интегрируется в split-режиме только с `EulerIntegrator`
+  (неявный шаг по P и ν-буфер задержки); network-wide режим для неё не
+  предназначен.
 
 ### Сравнение режимов
 

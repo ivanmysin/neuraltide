@@ -259,7 +259,8 @@ check = compare_bptt_adjoint(network, loss_fn, t_seq, inputs=inputs, target=targ
   проводите в точке вдали от минимума (как в примере выше, со сдвигом φ).
 - Наклоны, зависшие у 0 или у предела округления, — повод проверить
   dtype (float32 округляет рано), шаг и границы параметров.
-- `dt_convergence` не предназначен для `BrunelFokkerPlanck`.
+- `dt_convergence` не предназначен для `BrunelFokkerPlanck`: шаг неявный
+  и использует собственный `dt` популяции, а не внешний `dt` сети.
 
 ## Локальные оптимизаторы: L-BFGS-B и least_squares
 

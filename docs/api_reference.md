@@ -295,10 +295,17 @@ FokkerPlanckPopulation(
 class BrunelFokkerPlanck(FokkerPlanckPopulation):
 ```
 
-Готовая реализация Brunel (2000), модель A: дрейф-диффузия на сетке
-`[v_min, v_theta]`, поглощающий порог, реинжекция `ν(t − τ_rp)` в
-`v_reset`, рефрактерная масса. Связь с сетью: `μ = mu_0 + I_syn`,
-σ — параметр.
+Готовая реализация Brunel (2000), модель A, в абсолютном
+физиологическом фрейме (мВ):
+
+```
+a(V) = [−g_L (V − E_L) + I_syn + I_inj] / C_m
+D    = σ_I² / (2 C_m²)
+```
+
+сетка `[V_reset, V_th]`, поглощающий порог, реинжекция `ν(t − τ_rp)`
+в `V_reset`, рефрактерная масса. Связь с сетью: `I_syn` в мкА/см²
+добавляется к дрейфу; `v_mean` возвращается в абсолютных мВ.
 
 **Конструктор**:
 ```python
@@ -306,16 +313,17 @@ BrunelFokkerPlanck(
     dt: float,
     params: dict,
     grid_size: int = 300,
-    v_min: float = -100.0,
     **kwargs
 )
 ```
 
 **Параметры**:
-- `tau_m`, `v_theta`, `v_reset`, `tau_rp`, `mu_0`, `sigma_ext`
+- `C_m`, `g_L`, `E_L`, `V_th`, `V_reset`, `tau_rp`,
+  `I_inj` (опционально), `sigma_I` (опционально)
 
-**Состояние**: `[P, p_r, nu_buf]` (n_units = 1). Рекомендуются
-Euler/Heun (буфер задержки точен для Эйлера).
+**Состояние**: `[P, p_r, nu_buf]` (n_units = 1). Используйте
+`EulerIntegrator`: шаг неявный по P, и `derivatives` возвращает
+эффективную производную шага.
 
 ### InputPopulation (deprecated)
 

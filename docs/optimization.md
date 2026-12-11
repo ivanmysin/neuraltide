@@ -400,7 +400,7 @@ augmented Lagrangian). Residual-раскладка `r = [r_data; √w·gap_k]` �
 `0->1, 1->2, ...` и `finalize`/`to_single_shooting_problem` сохраняются
 (single shooting стартует из base state). `initialize_from_single_shooting`
 не создаёт переменные для фиксированного сегмента 0.
-`BrunelFokkerPlanck` не поддерживается (буфер задержки и CFL-субшагивание
+`BrunelFokkerPlanck` не поддерживается (буфер задержки и неявный шаг
 несовместимы с точной сегментацией) — честный `NotImplementedError`.
 
 ## Continuation-расписания (`schedules`)
