@@ -910,7 +910,8 @@ AdjointSolver(network, integrator=None)
   (split и network-wide).
 
 **Методы**:
-- `compute_gradients(t_sequence, inputs, target, loss_fn) -> Tuple[List, List, NetworkOutput]`
+- `compute_gradients(t_sequence, inputs, target, loss_fn, initial_state=None) -> Tuple[List, List, NetworkOutput]`;
+  `inputs=None` (переданный явно) допустим и эквивалентен пустому входу
 
 ---
 

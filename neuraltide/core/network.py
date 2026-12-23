@@ -230,7 +230,8 @@ class NetworkGraph:
             Tensor[batch, T, total_input_units] — сконкатенированный
             в порядке declare_input(). При отсутствии объявленных
             входов (пустой input_dict) возвращает нулевой тензор
-            [1, 1, 0] — заглушку, эквивалентную inputs=None в call().
+            [1, 1, 0] — заглушку, эквивалентную inputs=None в call()
+            при batch=1.
         """
         parts = []
         for name in self._input_names:
