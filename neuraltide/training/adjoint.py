@@ -390,7 +390,7 @@ class AdjointSolver(tf.Module):
     def compute_gradients(
         self,
         t_sequence: TensorType,
-        inputs: TensorType,
+        inputs: Optional[TensorType],
         target: Dict[str, TensorType],
         loss_fn: BaseLoss,
         initial_state: Optional[Tuple[StateList, StateList]] = None,
@@ -401,6 +401,9 @@ class AdjointSolver(tf.Module):
         Args:
             t_sequence: временная последовательность [batch, T, 1].
             inputs: упакованные внешние входы [batch, T, total_input_units].
+                None (переданный явно) допустим при отсутствии
+                объявленных входов — материализуется тензор нулевой
+                ширины [batch, T, 0].
             target: целевые траектории {name: [batch, T, n]}.
             loss_fn: потеря с per_step_loss (аддитивная конвенция:
                 полная loss == sum_t per_step_loss).
@@ -420,6 +423,15 @@ class AdjointSolver(tf.Module):
             error, поэтому градиенты stability-штрафа тождественно нулевые
             (с предупреждением UserWarning, см. _stability_gradients).
         """
+        if t_sequence.shape.rank == 2:
+            t_sequence = t_sequence[:, :, tf.newaxis]
+
+        if inputs is None:
+            inputs = tf.zeros(
+                [tf.shape(t_sequence)[0], tf.shape(t_sequence)[1], 0],
+                dtype=neuraltide.config.get_dtype(),
+            )
+
         output, _, state_info = self.forward_pass(
             t_sequence, inputs, initial_state=initial_state
         )

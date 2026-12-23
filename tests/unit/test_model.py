@@ -3,12 +3,50 @@
 import numpy as np
 import tensorflow as tf
 
+import neuraltide
 from neuraltide.core.network import NetworkGraph, NetworkRNN
 from neuraltide.populations import IzhikevichMeanField
 from neuraltide.synapses import TsodyksMarkramSynapse
 from neuraltide.inputs import VonMisesGenerator
 from neuraltide.integrators import RK4Integrator
 from neuraltide.training import MSELoss, CompositeLoss
+
+
+def test_pack_inputs_empty_dict_matches_inputs_none():
+    """pack_inputs({}) в сети без declare_input эквивалентен inputs=None."""
+    neuraltide.config.set_dtype(tf.float64)
+
+    dt = 0.05
+    pop = IzhikevichMeanField(
+        dt=dt,
+        params={
+            "tau_pop": {"value": 1.0, "trainable": False},
+            "alpha": {"value": 0.5, "trainable": False},
+            "a": {"value": 0.02, "trainable": False},
+            "b": {"value": 0.2, "trainable": False},
+            "w_jump": {"value": 0.1, "trainable": False},
+            "Delta_I": {"value": 0.5, "trainable": True},
+            "I_ext": {"value": 0.1, "trainable": True},
+        },
+    )
+    graph = NetworkGraph(dt=dt)
+    graph.add_population("exc", pop)
+    network = NetworkRNN(graph, integrator=RK4Integrator())
+
+    t_seq = tf.constant(
+        (np.arange(50, dtype=np.float64) * dt)[None, :, None], dtype=tf.float64
+    )
+
+    out_none = network(t_seq)
+    out_empty = network(t_seq, inputs=graph.pack_inputs({}))
+
+    for name in out_none.firing_rates:
+        max_diff = float(
+            tf.reduce_max(
+                tf.abs(out_none.firing_rates[name] - out_empty.firing_rates[name])
+            )
+        )
+        assert max_diff < 1e-12, f"{name}: mismatch {max_diff:.3e}"
 
 
 def _make_simple_network(dt=0.05):

@@ -228,7 +228,9 @@ class NetworkGraph:
 
         Returns:
             Tensor[batch, T, total_input_units] — сконкатенированный
-            в порядке declare_input().
+            в порядке declare_input(). При отсутствии объявленных
+            входов (пустой input_dict) возвращает нулевой тензор
+            [1, 1, 0] — заглушку, эквивалентную inputs=None в call().
         """
         parts = []
         for name in self._input_names:
@@ -243,6 +245,8 @@ class NetworkGraph:
                     f"Input '{name}': last dim is {t.shape[-1]}, expected {expected}"
                 )
             parts.append(t)
+        if not parts:
+            return tf.zeros([1, 1, 0], dtype=neuraltide.config.get_dtype())
         return tf.concat(parts, axis=-1)
 
 

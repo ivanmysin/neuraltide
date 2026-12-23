@@ -469,6 +469,64 @@ class TestAdjointNumericalGradient:
         assert has_nonzero_grad, "Should have non-zero gradients"
 
 
+def test_compute_gradients_inputs_none():
+    """compute_gradients с явным inputs=None в сети без declare_input.
+
+    Градиенты adjoint должны совпадать с BPTT до 1e-6*scale (float64).
+    """
+    import neuraltide
+
+    neuraltide.config.set_dtype(tf.float64)
+
+    dt = 0.1
+    n_steps = 30
+    pop = IzhikevichMeanField(
+        dt=dt,
+        params={
+            "tau_pop": {"value": 1.0, "trainable": False},
+            "alpha": {"value": 0.5, "trainable": False},
+            "a": {"value": 0.02, "trainable": False},
+            "b": {"value": 0.2, "trainable": False},
+            "w_jump": {"value": 0.1, "trainable": False},
+            "Delta_I": {"value": 0.5, "trainable": True, "min": 0.01, "max": 2.0},
+            "I_ext": {"value": 0.1, "trainable": True, "min": -2.0, "max": 2.0},
+        },
+    )
+    graph = NetworkGraph(dt=dt)
+    graph.add_population("exc", pop)
+    network = NetworkRNN(graph, integrator=RK4Integrator())
+
+    t_values = np.arange(n_steps, dtype=np.float64) * dt
+    t_seq = tf.constant(t_values[None, :, None], dtype=tf.float64)
+    target_arr = (10.0 + 5.0 * np.sin(2 * np.pi * 8.0 * t_values / 1000.0))[
+        None, :, None
+    ]
+    target = {"exc": tf.constant(target_arr, dtype=tf.float64)}
+    loss_fn = CompositeLoss([(1.0, MSELoss(target))])
+
+    with tf.GradientTape() as bptt_tape:
+        bptt_out = network(t_seq, training=False)
+        bptt_loss = loss_fn(bptt_out, network)
+    bptt_grads = bptt_tape.gradient(bptt_loss, network.trainable_variables)
+
+    from neuraltide.training.adjoint import AdjointSolver
+
+    solver = AdjointSolver(network, network._integrator)
+    adj_grads, variables, adj_output = solver.compute_gradients(
+        t_seq, None, target, loss_fn
+    )
+
+    assert len(adj_grads) == len(bptt_grads)
+    for var, g_b, g_a in zip(network.trainable_variables, bptt_grads, adj_grads):
+        assert g_b is not None, f"{var.name}: BPTT gradient is None (sanity)"
+        assert g_a is not None, f"{var.name}: adjoint gradient is None"
+        max_diff = float(tf.reduce_max(tf.abs(g_b - g_a)))
+        scale = max(1.0, float(tf.reduce_max(tf.abs(g_b))))
+        assert max_diff <= 1e-6 * scale, (
+            f"{var.name}: adjoint vs BPTT max diff {max_diff:.3e} (scale {scale:.3e})"
+        )
+
+
 class TestAdjointTrainStep:
     """Tests for training step with adjoint method."""
 
