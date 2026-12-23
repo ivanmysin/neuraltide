@@ -25,20 +25,19 @@ Loss convention: per_step_loss возвращает аддитивный вкл�
 """
 
 import warnings
-from typing import Dict, List, Tuple, Optional
 
 import tensorflow as tf
 
 import neuraltide
 import neuraltide.config
 from neuraltide.core.network import (
-    NetworkRNN,
     NetworkOutput,
+    NetworkRNN,
     _step_fn,
-    unpack_state,
     get_firing_rates,
+    unpack_state,
 )
-from neuraltide.core.types import TensorType, StateList
+from neuraltide.core.types import StateList, TensorType
 from neuraltide.integrators.base import BaseIntegrator
 from neuraltide.training.losses import BaseLoss, CompositeLoss
 
@@ -47,10 +46,10 @@ def _sanitise(name: str) -> str:
     return name.replace("/", "_").replace(":", "_").replace(".", "_")
 
 
-def _extract_masks(loss_fn: BaseLoss) -> Optional[Dict[str, TensorType]]:
+def _extract_masks(loss_fn: BaseLoss) -> dict[str, TensorType] | None:
     """Собирает маски термов потери в один dict {pop_name: mask_tensor}."""
     terms = loss_fn.terms if isinstance(loss_fn, CompositeLoss) else [(1.0, loss_fn)]
-    masks: Dict[str, TensorType] = {}
+    masks: dict[str, TensorType] = {}
     for _, sub in terms:
         m = getattr(sub, "mask", None)
         if m:
@@ -59,8 +58,8 @@ def _extract_masks(loss_fn: BaseLoss) -> Optional[Dict[str, TensorType]]:
 
 
 def _slice_mask_step(
-    mask_dict: Optional[Dict[str, TensorType]], t: TensorType
-) -> Optional[Dict[str, TensorType]]:
+    mask_dict: dict[str, TensorType] | None, t: TensorType
+) -> dict[str, TensorType] | None:
     """Срез масок на шаг t; маски без временной оси передаются как есть."""
     if mask_dict is None:
         return None
@@ -89,7 +88,7 @@ class AdjointSolver(tf.Module):
     def __init__(
         self,
         network: NetworkRNN,
-        integrator: Optional[BaseIntegrator] = None,
+        integrator: BaseIntegrator | None = None,
     ):
         super().__init__()
         self._network = network
@@ -101,8 +100,8 @@ class AdjointSolver(tf.Module):
         for v in self._trainable:
             setattr(self, "v_" + _sanitise(v.name), v)
 
-        trainable_set = set(id(v) for v in self._trainable)
-        self._trainable_to_grad_idx: Dict[int, int] = {}
+        trainable_set = {id(v) for v in self._trainable}
+        self._trainable_to_grad_idx: dict[int, int] = {}
         for i, v in enumerate(network.trainable_variables):
             if id(v) in trainable_set:
                 self._trainable_to_grad_idx[id(v)] = len(self._trainable_to_grad_idx)
@@ -112,12 +111,12 @@ class AdjointSolver(tf.Module):
     def forward_pass(
         self,
         t_sequence: TensorType,
-        inputs: Optional[TensorType] = None,
-        initial_state: Optional[Tuple[StateList, StateList]] = None,
-    ) -> Tuple[
+        inputs: TensorType | None = None,
+        initial_state: tuple[StateList, StateList] | None = None,
+    ) -> tuple[
         NetworkOutput,
-        Tuple[StateList, StateList],
-        Tuple[StateList, StateList, List[TensorType], List[TensorType]],
+        tuple[StateList, StateList],
+        tuple[StateList, StateList, list[TensorType], list[TensorType]],
     ]:
         if t_sequence.shape.rank == 2:
             t_sequence = t_sequence[:, :, tf.newaxis]
@@ -158,9 +157,9 @@ class AdjointSolver(tf.Module):
         self,
         init_pop: StateList,
         init_syn: StateList,
-        pop_stacked: List[TensorType],
-        syn_stacked: List[TensorType],
-    ) -> Tuple[Tuple[TensorType, ...], Tuple[TensorType, ...]]:
+        pop_stacked: list[TensorType],
+        syn_stacked: list[TensorType],
+    ) -> tuple[tuple[TensorType, ...], tuple[TensorType, ...]]:
         pop_full = tuple(
             tf.concat([[init_pop[i]], pop_stacked[i]], axis=0)
             for i in range(len(pop_stacked))
@@ -176,18 +175,18 @@ class AdjointSolver(tf.Module):
     @tf.function
     def _forward_only(
         self,
-        pop_tup: Tuple[TensorType, ...],
-        syn_tup: Tuple[TensorType, ...],
+        pop_tup: tuple[TensorType, ...],
+        syn_tup: tuple[TensorType, ...],
         t_val: TensorType,
-        input_rates_step: Dict[str, TensorType],
-        target_dict: Dict[str, TensorType],
-        mask_dict: Optional[Dict[str, TensorType]],
+        input_rates_step: dict[str, TensorType],
+        target_dict: dict[str, TensorType],
+        mask_dict: dict[str, TensorType] | None,
         loss_fn_obj: BaseLoss,
         dtype: tf.DType,
-    ) -> Tuple[
-        Tuple[TensorType, ...],
-        Tuple[TensorType, ...],
-        Dict[str, TensorType],
+    ) -> tuple[
+        tuple[TensorType, ...],
+        tuple[TensorType, ...],
+        dict[str, TensorType],
         TensorType,
     ]:
         # integration_mode захвачен из self при трейсе (Python-константа):
@@ -219,15 +218,15 @@ class AdjointSolver(tf.Module):
     @tf.function
     def _compiled_backward_loop(
         self,
-        pop_full: Tuple[TensorType, ...],
-        syn_full: Tuple[TensorType, ...],
+        pop_full: tuple[TensorType, ...],
+        syn_full: tuple[TensorType, ...],
         t_sequence: TensorType,
         inputs_T: TensorType,
-        target: Dict[str, TensorType],
-        mask_dict: Optional[Dict[str, TensorType]],
+        target: dict[str, TensorType],
+        mask_dict: dict[str, TensorType] | None,
         loss_fn_obj: BaseLoss,
         dtype: tf.DType,
-    ) -> List[TensorType]:
+    ) -> list[TensorType]:
         n_pop = len(pop_full)
         n_syn = len(syn_full)
 
@@ -265,7 +264,7 @@ class AdjointSolver(tf.Module):
                 tape.watch(pop_list)
                 tape.watch(syn_list)
 
-                new_pop, new_syn, y_dict, l_t1 = self._forward_only(
+                new_pop, new_syn, _y_dict, l_t1 = self._forward_only(
                     pop_t,
                     syn_t,
                     t_val,
@@ -311,10 +310,10 @@ class AdjointSolver(tf.Module):
         self,
         t_sequence: TensorType,
         inputs: TensorType,
-        state_info: Tuple[StateList, StateList, List[TensorType], List[TensorType]],
-        target: Dict[str, TensorType],
+        state_info: tuple[StateList, StateList, list[TensorType], list[TensorType]],
+        target: dict[str, TensorType],
         loss_fn: BaseLoss,
-    ) -> List[TensorType]:
+    ) -> list[TensorType]:
         if t_sequence.shape.rank == 2:
             t_sequence = t_sequence[:, :, tf.newaxis]
 
@@ -344,7 +343,7 @@ class AdjointSolver(tf.Module):
             dtype,
         )
 
-        grad_list: List[TensorType] = list(dtheta_step_list)
+        grad_list: list[TensorType] = list(dtheta_step_list)
         return [
             grad_list[self._trainable_to_grad_idx[id(v)]]
             if id(v) in self._trainable_to_grad_idx
@@ -357,12 +356,12 @@ class AdjointSolver(tf.Module):
     @tf.function
     def _stab_forward_step(
         self,
-        pop_tup: Tuple[TensorType, ...],
-        syn_tup: Tuple[TensorType, ...],
+        pop_tup: tuple[TensorType, ...],
+        syn_tup: tuple[TensorType, ...],
         stab_acc: TensorType,
         t_val: TensorType,
         dtype: tf.DType,
-    ) -> Tuple[Tuple[TensorType, ...], Tuple[TensorType, ...], TensorType]:
+    ) -> tuple[tuple[TensorType, ...], tuple[TensorType, ...], TensorType]:
         """Один шаг короткого прогона для градиентов stability-штрафа.
 
         Идёт через тот же integration_mode, что и основной adjoint. В режиме
@@ -390,11 +389,11 @@ class AdjointSolver(tf.Module):
     def compute_gradients(
         self,
         t_sequence: TensorType,
-        inputs: Optional[TensorType],
-        target: Dict[str, TensorType],
+        inputs: TensorType | None,
+        target: dict[str, TensorType],
         loss_fn: BaseLoss,
-        initial_state: Optional[Tuple[StateList, StateList]] = None,
-    ) -> Tuple[List[TensorType], List[tf.Variable], NetworkOutput]:
+        initial_state: tuple[StateList, StateList] | None = None,
+    ) -> tuple[list[TensorType], list[tf.Variable], NetworkOutput]:
         """
         Вычисляет градиенты потери через adjoint-метод.
 
@@ -465,7 +464,7 @@ class AdjointSolver(tf.Module):
     @staticmethod
     def _split_composite_loss(
         loss_fn: CompositeLoss,
-    ) -> Tuple[Optional[BaseLoss], List[Tuple[float, BaseLoss]]]:
+    ) -> tuple[BaseLoss | None, list[tuple[float, BaseLoss]]]:
         from neuraltide.training.losses import StabilityPenalty
 
         main_terms = [
@@ -485,7 +484,7 @@ class AdjointSolver(tf.Module):
 
         return CompositeLoss(main_terms), stab_terms
 
-    def _stability_gradients(self) -> List[TensorType]:
+    def _stability_gradients(self) -> list[TensorType]:
         """
         Градиенты StabilityPenalty отдельным коротким прогоном.
 

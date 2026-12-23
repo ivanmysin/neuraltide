@@ -1,10 +1,9 @@
 import tensorflow as tf
-from typing import Dict, Tuple
 
 import neuraltide
 import neuraltide.config
 from neuraltide.core.base import SynapseModel
-from neuraltide.core.types import TensorType, StateList, cast_if_needed
+from neuraltide.core.types import StateList, TensorType, cast_if_needed
 
 
 class NMDASynapse(SynapseModel):
@@ -51,7 +50,7 @@ class NMDASynapse(SynapseModel):
         post_voltage: TensorType,
         state: StateList,
         dt: float,
-    ) -> Tuple[Dict[str, TensorType], StateList]:
+    ) -> tuple[dict[str, TensorType], StateList]:
         gnmda, dgnmda = state
 
         dtype = neuraltide.config.get_dtype()
@@ -127,7 +126,7 @@ class NMDASynapse(SynapseModel):
         state: StateList,
         pre_firing_rate: TensorType,
         post_voltage: TensorType,
-    ) -> Dict[str, TensorType]:
+    ) -> dict[str, TensorType]:
         """
         Compute synaptic current and conductance from state.
 
@@ -155,7 +154,7 @@ class NMDASynapse(SynapseModel):
         return {"I_syn": I_syn, "g_syn": g_syn}
 
     @property
-    def parameter_spec(self) -> Dict[str, Dict[str, any]]:
+    def parameter_spec(self) -> dict[str, dict[str, any]]:
         return {
             "gsyn_max_nmda": {
                 "shape": (self.n_pre, self.n_post),
