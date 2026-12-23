@@ -1,5 +1,6 @@
-import tensorflow as tf
 import numpy as np
+import pytest
+import tensorflow as tf
 
 from neuraltide.integrators import EulerIntegrator
 from neuraltide.synapses import (
@@ -209,6 +210,37 @@ class TestStaticSynapseDerivatives:
         derivs = syn.derivatives(state, pre_rate, post_v)
 
         assert len(derivs) == 0, "Static synapse should have empty derivatives"
+
+    @pytest.mark.parametrize("dt", [0.1, 0.5, 1.0])
+    def test_static_forward_matches_compute_current(self, dt):
+        """forward() and compute_current() give identical frequency-scaled current.
+
+        FRpre_normed = pconn * (pre_firing_rate / 1000) — no dt factor.
+        With pre=100 Hz, gsyn_max=1, pconn=1, e_r=0.5, post_v=0.1:
+        I_syn = 1 * (100/1000) * (0.5 - 0.1) = 0.040, g_syn = 0.1.
+        """
+        n_pre, n_post = 1, 1
+        params = {
+            "gsyn_max": np.ones((n_pre, n_post)),
+            "pconn": np.ones((n_pre, n_post)),
+            "e_r": np.full((n_pre, n_post), 0.5),
+        }
+        syn = StaticSynapse(n_pre=n_pre, n_post=n_post, dt=dt, params=params)
+
+        state = syn.get_initial_state()
+        pre_rate = tf.ones([1, n_pre]) * 100.0
+        post_v = tf.ones([1, n_post]) * 0.1
+
+        fwd_currents, new_state = syn.forward(pre_rate, post_v, state, dt)
+        cc_currents = syn.compute_current(state, pre_rate, post_v)
+
+        assert new_state == [], "Static synapse should not change state"
+        np.testing.assert_allclose(fwd_currents["I_syn"].numpy(), 0.040, rtol=1e-6)
+        np.testing.assert_allclose(cc_currents["I_syn"].numpy(), 0.040, rtol=1e-6)
+        np.testing.assert_allclose(
+            fwd_currents["g_syn"].numpy(), cc_currents["g_syn"].numpy(), rtol=1e-6
+        )
+        np.testing.assert_allclose(fwd_currents["g_syn"].numpy(), 0.1, rtol=1e-6)
 
 
 class TestCompositeSynapseDerivatives:

@@ -15,6 +15,12 @@ class StaticSynapse(SynapseModel):
 
     I_syn = gsyn_max * FRpre_normed * (e_r - post_v)
     g_syn = gsyn_max * FRpre_normed
+
+    где FRpre_normed = pconn * (pre_firing_rate / 1000) — частотная
+    семантика (без dt), согласованная с compute_current():
+    forward() и compute_current() дают одинаковый ток. Параметр dt
+    сохранён в сигнатуре forward() по контракту SynapseModel, но на
+    результат не влияет.
     """
 
     def __init__(self, n_pre: int, n_post: int, dt: float, params: dict, **kwargs):
@@ -42,7 +48,7 @@ class StaticSynapse(SynapseModel):
         pconn = _c(self.pconn, dtype)
         e_r = _c(self.e_r, dtype)
 
-        firing_probs = dt * pre_firing_rate / 1000.0
+        firing_probs = pre_firing_rate / 1000.0
         FRpre_normed = pconn * firing_probs[:, :, tf.newaxis]  # [B, n_pre, n_post]
 
         post_v = post_voltage[:, tf.newaxis, :]  # [B, 1, n_post]

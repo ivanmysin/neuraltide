@@ -55,7 +55,9 @@ I_syn = gsyn_max * FRpre_normed * (e_r - post_v)
 g_syn = gsyn_max * FRpre_normed
 ```
 
-где `FRpre_normed = pconn * (dt * pre_firing_rate / 1000)`
+где `FRpre_normed = pconn * (pre_firing_rate / 1000)` (частотная семантика, без dt).
+`forward()` и `compute_current()` дают одинаковый ток; параметр `dt` в сигнатуре
+`forward()` сохранён по контракту `SynapseModel`, но на результат не влияет.
 
 ### Конструктор
 
