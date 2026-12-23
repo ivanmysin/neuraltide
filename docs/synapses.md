@@ -116,10 +116,7 @@ state_size = []  # пустой список, нет состояния
 **Файл**: `neuraltide/synapses/second_order.py`
 
 Непластичный синапс с фильтром второго порядка (двойная экспонента)
-между пресинаптической частотой разрядов и проводимостью. Поддерживает
-adjoint-метод градиентов (реализованы `adjoint_derivatives()`,
-`parameter_jacobian()`, `compute_current_state_vjp()`,
-`compute_current_param_grad()`).
+между пресинаптической частотой разрядов и проводимостью.
 
 ### Уравнения
 
@@ -297,14 +294,43 @@ state_size = [
 a_  = A * exp(-dt/tau_d)
 r_  = 1 + (R - 1 + tau_d/(tau_d - tau_r)*A) * exp(-dt/tau_r) - tau_d/(tau_d - tau_r)*A
 u_  = U * exp(-dt/tau_f)
-
-R_new = r_ - U * r_ * FRpre_normed
 U_new = u_ + Uinc*(1 - u_)*FRpre_normed
-A_new = a_ + U * r_ * FRpre_normed
+released = U_new * r_ * FRpre_normed
+
+R_new = r_ - released
+A_new = a_ + released
 
 I_syn = gsyn_max * A_new * (e_r - post_v)
 g_syn = gsyn_max * A_new
 ```
+
+где `FRpre_normed = pconn * dt * pre_firing_rate / 1000` — «вероятность
+спайка за шаг».
+
+### Две численные схемы
+
+Для TsodyksMarkram существуют две внутренне согласованные, но разные
+численные схемы:
+
+1. **`forward()` (standalone-API)** — аналитические экспоненциальные
+   пропагаторы между шагами (см. уравнения выше). Релиз считается через
+   обновлённое использование `U_new` (тайминг hippocampome):
+   `released = U_new * r_ * FRpre_normed`. Множитель
+   `dt * pre_firing_rate / 1000` трактуется как вероятность спайка
+   пресинаптического нейрона за шаг.
+2. **Сетевой прогон** — ОДУ-форма `derivatives()`:
+   `dA/dt = -A/tau_d + U*R*s`, `dU/dt = -U/tau_f + Uinc*(1-U)*s`,
+   `dR/dt = (1 - R - A)/tau_r - U*R*s`, где
+   `s = pconn * pre_firing_rate / 1000`; интегрируется выбранным
+   интегратором (`integration_mode='split'` по умолчанию, либо
+   `'network'`). Здесь релиз идёт через текущее `U` на каждом
+   (под)шаге интегратора.
+
+Обе схемы сходятся при `dt → 0`, но при больших `dt` расходятся на
+`O(dt)` — это ожидаемо: это разные дискретизации одной и той же
+непрерывной динамики. Сетевые траектории (`NetworkRNN`) используют
+только схему 2; `forward()` — отдельный аналитический шаг для
+прямого вызова (например, в тестах и standalone-сценариях).
 
 ### Переменные состояния
 
@@ -477,18 +503,29 @@ state_size = static.state_size + nmda.state_size + stp.state_size
 
 ## Синаптическая динамика в сети
 
-Синапсы обновляются на каждом временном шаге в `_step_fn`:
+В сетевом прогоне (`NetworkRNN`) синапсы обновляются не через `forward()`,
+а через ОДУ-форму `derivatives()` выбранного интегратора. В режиме
+`integration_mode='split'` (по умолчанию) на каждом временном шаге:
 
 ```python
 # Для каждого синапса:
-pre_rate = src_pop.get_firing_rate(src_state)  # [1, n_pre]
-post_v = tgt_pop.observables(tgt_state)['v_mean']  # [1, n_post]
+pre_rate = src_pop.get_firing_rate(src_state)  # [B, n_pre]
+post_v = tgt_pop.observables(tgt_state)['v_mean']  # [B, n_post]
 
-current_dict, new_syn_state = synapse.forward(
-    pre_rate, post_v, syn_state, dt
+new_syn_state, local_err = integrator.step_synapse(
+    synapse, syn_state, pre_rate, post_v, dt
 )
+
+# Токи по уже обновлённым состояниям синапсов:
+current_dict = synapse.compute_current(new_syn_state, pre_rate, post_v)
 
 # Накопление токов к целевой популяции:
 syn_I[tgt] += current_dict['I_syn']
 syn_g[tgt] += current_dict['g_syn']
 ```
+
+В режиме `'network'` интегратор получает согласованную правую часть всей
+связанной сети (`_JointNetworkRHS`) через `step_network(...)`; токи и
+производные вычисляются по состояниям на начало шага. Схема `forward()`
+при этом не используется — она предназначена для standalone-вызовов
+(см. «Две численные схемы» в разделе TsodyksMarkramSynapse).

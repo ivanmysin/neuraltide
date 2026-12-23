@@ -18,9 +18,10 @@ class TsodyksMarkramSynapse(SynapseModel):
         r_  = 1 + (R - 1 + tau_d/(tau_d - tau_r)*A) * exp(-dt/tau_r)
               - tau_d/(tau_d - tau_r)*A
         u_  = U * exp(-dt/tau_f)
-        R_new = r_ - U * r_ * FRpre_normed
         U_new = u_ + Uinc*(1 - u_)*FRpre_normed
-        A_new = a_ + U * r_ * FRpre_normed
+        released = U_new * r_ * FRpre_normed
+        R_new = r_ - released
+        A_new = a_ + released
     """
 
     def __init__(self, n_pre: int, n_post: int, dt: float, params: dict, **kwargs):
@@ -82,9 +83,9 @@ class TsodyksMarkramSynapse(SynapseModel):
         r_ = 1.0 + (R - 1.0 + tau1r * A) * exp_r - tau1r * A
         u_ = U * exp_f
 
-        released = U * r_ * FRpre_normed
-
         U_new = u_ + Uinc * (1.0 - u_) * FRpre_normed
+        released = U_new * r_ * FRpre_normed
+
         A_new = a_ + released
         R_new = r_ - released
 

@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 import tensorflow as tf
 
+import neuraltide.config
 from neuraltide.integrators import EulerIntegrator
 from neuraltide.synapses import (
     TsodyksMarkramSynapse,
@@ -123,6 +124,62 @@ class TestTsodyksMarkramDerivatives:
         for i in range(len(state)):
             diff = tf.reduce_mean(tf.abs(state[i] - target_state_fwd[i]))
             assert diff < 0.1, f"State {i}: Euler diff {diff:.4f} should be small"
+
+
+class TestTsodyksMarkramForward:
+    """Tests for TsodyksMarkramSynapse forward() (analytic one-step scheme)."""
+
+    def test_tm_forward_release_uses_updated_u(self):
+        """Релиз считается через U_new (обновлённый u), а не через U.
+
+        Ручной одношаговый эталон в numpy: U_new = u_ + Uinc*(1-u_)*s,
+        released = U_new * r_ * s, R_new = r_ - released, A_new = a_ + released
+        (тайминг hippocampome). Совпадение с forward() до 1e-12 в float64.
+        """
+        neuraltide.config.set_dtype(tf.float64)
+        n_pre, n_post = 1, 1
+        dt = 1.0
+        R0, U0, A0 = 0.8, 0.1, 0.05
+        tau_f, tau_d, tau_r = 100.0, 200.0, 10.0
+        Uinc = 0.5
+        s = 0.1  # FRpre_normed = pconn * dt * pre_rate / 1000
+        pre_rate = 100.0  # при pconn=1, dt=1: 1 * 1 * 100 / 1000 = 0.1
+
+        params = {
+            "gsyn_max": np.ones((n_pre, n_post)) * 0.01,
+            "tau_f": np.ones((n_pre, n_post)) * tau_f,
+            "tau_d": np.ones((n_pre, n_post)) * tau_d,
+            "tau_r": np.ones((n_pre, n_post)) * tau_r,
+            "Uinc": np.ones((n_pre, n_post)) * Uinc,
+            "pconn": np.ones((n_pre, n_post)),
+            "e_r": np.zeros((n_pre, n_post)),
+        }
+        syn = TsodyksMarkramSynapse(n_pre=n_pre, n_post=n_post, dt=dt, params=params)
+
+        state = [
+            tf.constant([[[R0]]], dtype=tf.float64),
+            tf.constant([[[U0]]], dtype=tf.float64),
+            tf.constant([[[A0]]], dtype=tf.float64),
+        ]
+        pre_rate_t = tf.constant([[pre_rate]], dtype=tf.float64)
+        post_v_t = tf.zeros([1, n_post], dtype=tf.float64)
+
+        _, new_state = syn.forward(pre_rate_t, post_v_t, state, dt)
+
+        # Ручной numpy-эталон
+        a_ = A0 * np.exp(-dt / tau_d)
+        tau1r = tau_d / (tau_d - tau_r)
+        r_ = 1.0 + (R0 - 1.0 + tau1r * A0) * np.exp(-dt / tau_r) - tau1r * A0
+        u_ = U0 * np.exp(-dt / tau_f)
+        U_new_ref = u_ + Uinc * (1.0 - u_) * s
+        released_ref = U_new_ref * r_ * s
+        R_new_ref = r_ - released_ref
+        A_new_ref = a_ + released_ref
+
+        R_new, U_new, A_new = [t.numpy() for t in new_state]
+        np.testing.assert_allclose(U_new, U_new_ref, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(R_new, R_new_ref, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(A_new, A_new_ref, rtol=1e-12, atol=1e-12)
 
 
 class TestNMDADerivatives:
