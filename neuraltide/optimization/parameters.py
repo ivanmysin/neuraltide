@@ -3,7 +3,7 @@ ParameterSpace: единый реестр оптимизируемых пара�
 
 Сканирует `network._graph._populations` и `network._graph._synapses`,
 сопоставляет trainable-переменные владельцам по коротким именам
-(подход ``neuraltide/training/adjoint.py:_get_named_vars``) и строит
+(как в ``neuraltide/training/adjoint.py``) и строит
 плоский вектор φ оптимизатора связанный с физическими θ через
 поэлементные Transform'ы.
 

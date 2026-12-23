@@ -168,7 +168,7 @@ print("  Forward : stores states_sequence (plain tensors, no TF graph)")
 print("  Backward: one local GradientTape per step, deleted after each step")
 print("=" * 60)
 
-solver = AdjointSolver(network, network._integrator, use_analytical_adjoint=False)
+solver = AdjointSolver(network, network._integrator)
 
 
 def run_adjoint():

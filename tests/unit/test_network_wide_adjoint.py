@@ -2,9 +2,6 @@
 
 Покрытие:
 - discrete adjoint: градиенты совпадают с BPTT в float64 (Euler и RK4);
-- analytical adjoint + network -> NotImplementedError (до прогона);
-- split analytical adjoint: поведение прежнее (solver конструируется и
-  считает градиенты);
 - Trainer(grad_method="adjoint") в network-режиме: шаг обучения работает;
 - stability gradients: в network-режиме честные нули + UserWarning
   (скрытого падения нет, фиктивный градиент не выдумывается).
@@ -81,30 +78,6 @@ def _make_coupled_tm_network(integrator, integration_mode="network"):
     return network, gen
 
 
-def _make_recurrent_tm_network(integrator, integration_mode="split"):
-    """p1 <-> p2 (TM): связанная сеть без внешних входов.
-
-    Используется для split analytical adjoint: пре-существующий
-    analytical-путь не умеет синапсы от внешних входов (KeyError в
-    _compute_synaptic_context), поэтому здесь только популяции.
-    """
-    graph = NetworkGraph(dt=DT)
-    graph.add_population("p1", _make_pop("p1", 0.2))
-    graph.add_population("p2", _make_pop("p2", 0.1))
-    graph.add_synapse("p1->p2", _make_tm_synapse(), src="p1", tgt="p2")
-    graph.add_synapse("p2->p1", _make_tm_synapse(), src="p2", tgt="p1")
-    network = NetworkRNN(
-        graph,
-        integrator=integrator,
-        integration_mode=integration_mode,
-    )
-    return network
-
-
-def _zero_inputs(t_steps):
-    return tf.zeros([1, t_steps, 0], dtype=tf.float64)
-
-
 def _make_data(network, gen, t_steps):
     t_values = np.arange(t_steps, dtype=np.float64) * DT
     t_seq = tf.constant(t_values[None, :, None], dtype=tf.float64)
@@ -165,45 +138,6 @@ class TestDiscreteAdjointNetworkMode:
                 )
             )
             assert max_diff < 1e-12, f"{name}: forward mismatch {max_diff:.3e}"
-
-
-class TestAnalyticalAdjointNetworkMode:
-    """Analytical adjoint зашит под split: в network-режиме честный отказ."""
-
-    def test_network_mode_raises_not_implemented(self):
-        neuraltide.config.set_dtype(tf.float64)
-        network, _ = _make_coupled_tm_network(RK4Integrator(), "network")
-        with pytest.raises(NotImplementedError, match="integration_mode='network'"):
-            AdjointSolver(
-                network,
-                network._integrator,
-                use_analytical_adjoint=True,
-            )
-
-    def test_split_analytical_adjoint_still_works(self):
-        neuraltide.config.set_dtype(tf.float64)
-        network = _make_recurrent_tm_network(RK4Integrator(), "split")
-        solver = AdjointSolver(
-            network,
-            network._integrator,
-            use_analytical_adjoint=True,
-        )
-        assert solver._integration_mode == "split"
-
-        t_seq = tf.constant((np.arange(10, dtype=np.float64) * DT)[None, :, None])
-        inputs = _zero_inputs(10)
-        output = network(t_seq, inputs=inputs, training=False)
-        target = {k: v + 0.5 for k, v in output.firing_rates.items()}
-        grads, variables, _ = solver.compute_gradients(
-            t_seq,
-            inputs,
-            target,
-            CompositeLoss([(1.0, MSELoss(target))]),
-        )
-        assert len(grads) == len(network.trainable_variables)
-        for var, g in zip(variables, grads):
-            assert g is not None, f"{var.name}: analytical gradient is None"
-            assert np.all(np.isfinite(g.numpy())), f"{var.name}: non-finite grad"
 
 
 class TestTrainerAdjointNetworkMode:
