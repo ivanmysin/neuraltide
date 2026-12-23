@@ -12,9 +12,15 @@ class NMDASynapse(SynapseModel):
 
     Состояние: [gnmda, dgnmda], shape [n_pre, n_post].
 
-    Уравнения:
-        dgnmda_new = dgnmda + dt*(s_input - gnmda - (tau1 + tau2)*dgnmda) / (tau1*tau2)
-        gnmda_new  = gnmda + dt * dgnmda_new
+    ОДУ (derivatives):
+        d(gnmda)/dt  = dgnmda
+        d(dgnmda)/dt = (s_input - gnmda - (tau1 + tau2)*dgnmda) / (tau1*tau2)
+    где s_input = pconn_nmda * (nu_pre / 1000) — входная частота nu_pre в Гц,
+    приведённая к кГц (та же семантика drive-терма, что у derivatives).
+
+    forward() — один шаг полу-неявного Эйлера этой ОДУ с шагом dt:
+    обновлённый dgnmda используется для gnmda
+    (gnmda_new = gnmda + dt*dgnmda_new). Это не аналитический пропагатор.
 
     Магниевый блок:
         mg_block = 1 / (1 + Mgb * exp(-av*(post_v - v_ref)))
@@ -51,6 +57,13 @@ class NMDASynapse(SynapseModel):
         state: StateList,
         dt: float,
     ) -> tuple[dict[str, TensorType], StateList]:
+        """Один шаг полу-неявного Эйлера ОДУ синапса (см. derivatives).
+
+        pre_firing_rate — частота пресинаптической популяции в Гц;
+        drive-терм s_input = pconn*nu_pre/1000 совпадает с derivatives()
+        (без множителя dt). Возвращает токи, вычисленные для обновлённого
+        состояния [gnmda_new, dgnmda_new].
+        """
         gnmda, dgnmda = state
 
         dtype = neuraltide.config.get_dtype()
@@ -64,7 +77,7 @@ class NMDASynapse(SynapseModel):
         e_r_nmda = _c(self.e_r_nmda, dtype)
         v_ref = _c(self.v_ref, dtype)
 
-        firing_probs = dt * pre_firing_rate / 1000.0
+        firing_probs = pre_firing_rate / 1000.0
         s_input = pconn_nmda * firing_probs[:, :, tf.newaxis]  # [B, n_pre, n_post]
 
         dgnmda_new = dgnmda + dt * (

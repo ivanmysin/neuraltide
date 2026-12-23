@@ -14,6 +14,12 @@ class SecondOrderSynapse(SynapseModel):
 
     Уравнение:
         tau1 * tau2 * d²g_s/dt² + (tau1 + tau2) * dg_s/dt + g_s = nu_pre
+    где nu_pre = pconn * (rate_pre / 1000) — входная частота в Гц,
+    приведённая к кГц (та же семантика drive-терма, что у derivatives).
+
+    forward() — один шаг полу-неявного Эйлера этой ОДУ с шагом dt:
+    обновлённый dg_s используется для g_s (g_s_new = g_s + dt*dg_s_new).
+    Это не аналитический пропагатор.
 
     Стационарное состояние: g_s,eq = nu_pre
     Ток: I_syn = gsyn_max * g_s * (e_r - V)
@@ -47,6 +53,13 @@ class SecondOrderSynapse(SynapseModel):
         state: StateList,
         dt: float,
     ) -> tuple[dict[str, TensorType], StateList]:
+        """Один шаг полу-неявного Эйлера ОДУ синапса (см. derivatives).
+
+        pre_firing_rate — частота пресинаптической популяции в Гц;
+        drive-терм s_input = pconn*nu_pre/1000 совпадает с derivatives()
+        (без множителя dt). Возвращает токи, вычисленные для обновлённого
+        состояния [g_s_new, dg_s_new].
+        """
         g_s, dg_s = state
 
         dtype = neuraltide.config.get_dtype()
@@ -56,7 +69,7 @@ class SecondOrderSynapse(SynapseModel):
         pconn = tf.cast(self.pconn, dtype)
         e_r = tf.cast(self.e_r, dtype)
 
-        firing_probs = dt * pre_firing_rate / 1000.0
+        firing_probs = pre_firing_rate / 1000.0
         s_input = pconn * firing_probs[:, :, tf.newaxis]  # [B, n_pre, n_post]
 
         tau12 = tau1 * tau2

@@ -171,6 +171,8 @@ g_syn = gsyn_max · g_s
 
 где `ν_pre = pconn · pre_firing_rate / 1000` (частота в кГц).
 Стационарное состояние: `g_s,eq = ν_pre`.
+`forward()` — один шаг полу-неявного Эйлера этой ОДУ с шагом dt
+(обновлённый `dg_s` используется для `g_s`), не аналитический пропагатор.
 
 ### Конструктор
 
@@ -267,9 +269,18 @@ NMDA синапс с двойной экспонентой и магниевым
 ### Уравнения
 
 ```
-# Кинетика двойной экспоненты:
+# ОДУ (derivatives):
+d(gnmda)/dt  = dgnmda
+d(dgnmda)/dt = (s_input - gnmda - (tau1 + tau2)*dgnmda) / (tau1*tau2)
+
+# Drive-терм: входная частота nu_pre в Гц, приведённая к кГц
+# (та же семантика, что у derivatives):
+s_input = pconn_nmda * nu_pre / 1000
+
+# forward() — один шаг полу-неявного Эйлера этой ОДУ с шагом dt
+# (обновлённый dgnmda используется для gnmda; не аналитический пропагатор):
 dgnmda_new = dgnmda + dt*(s_input - gnmda - (tau1 + tau2)*dgnmda) / (tau1*tau2)
-gnmda_new = gnmda + dt * dgnmda_new
+gnmda_new  = gnmda + dt * dgnmda_new
 
 # Магниевый блок:
 mg_block = 1 / (1 + Mgb * exp(-av*(post_v - v_ref)))
