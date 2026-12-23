@@ -69,8 +69,8 @@ class NMDASynapse(SynapseModel):
         dtype = neuraltide.config.get_dtype()
         _c = cast_if_needed
         gsyn_max_nmda = _c(self.gsyn_max_nmda, dtype)
-        tau1_nmda = _c(self.tau1_nmda, dtype)
-        tau2_nmda = _c(self.tau2_nmda, dtype)
+        tau1_nmda = tf.maximum(_c(self.tau1_nmda, dtype), 1e-6)
+        tau2_nmda = tf.maximum(_c(self.tau2_nmda, dtype), 1e-6)
         Mgb = _c(self.Mgb, dtype)
         av_nmda = _c(self.av_nmda, dtype)
         pconn_nmda = _c(self.pconn_nmda, dtype)

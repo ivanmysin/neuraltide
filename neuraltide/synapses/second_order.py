@@ -64,8 +64,8 @@ class SecondOrderSynapse(SynapseModel):
 
         dtype = neuraltide.config.get_dtype()
         gsyn_max = tf.cast(self.gsyn_max, dtype)
-        tau1 = tf.cast(self.tau1, dtype)
-        tau2 = tf.cast(self.tau2, dtype)
+        tau1 = tf.maximum(tf.cast(self.tau1, dtype), 1e-6)
+        tau2 = tf.maximum(tf.cast(self.tau2, dtype), 1e-6)
         pconn = tf.cast(self.pconn, dtype)
         e_r = tf.cast(self.e_r, dtype)
 

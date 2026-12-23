@@ -322,6 +322,62 @@ class TestNMDAForward:
             atol=1e-12,
         )
 
+    def test_nmda_forward_clamps_tiny_tau(self):
+        """forward() клампит tau к 1e-6 (согласовано с derivatives()).
+
+        tau1_nmda=0.0 → результат конечен и совпадает с ручным
+        полу-неявным шагом Эйлера, где tau клампятся к 1e-6.
+        """
+        neuraltide.config.set_dtype(tf.float64)
+        n_pre, n_post = 2, 3
+        dt = 0.1
+        g0 = np.array([[0.20, 0.05, 0.10], [0.00, 0.30, 0.15]], dtype=np.float64)
+        d0 = np.array([[0.010, -0.020, 0.030], [0.005, 0.000, 0.020]], dtype=np.float64)
+        rate = np.array([[120.0, 80.0]], dtype=np.float64)  # [1, n_pre], Гц
+        post_v = np.array([[-65.0, -50.0, -70.0]], dtype=np.float64)
+        pconn = np.full((n_pre, n_post), 0.7)
+        tau1 = np.zeros((n_pre, n_post))  # экстремально малый time constant
+        tau2 = np.full((n_pre, n_post), 70.0)
+        params = {
+            "gsyn_max_nmda": np.full((n_pre, n_post), 0.02),
+            "tau1_nmda": tau1,
+            "tau2_nmda": tau2,
+            "Mgb": np.full((n_pre, n_post), 0.2),
+            "av_nmda": np.full((n_pre, n_post), 0.08),
+            "pconn_nmda": pconn,
+            "e_r_nmda": np.zeros((n_pre, n_post)),
+            "v_ref": np.zeros((n_pre, n_post)),
+        }
+        syn = NMDASynapse(n_pre=n_pre, n_post=n_post, dt=dt, params=params)
+
+        state = [
+            tf.constant(g0[None], dtype=tf.float64),
+            tf.constant(d0[None], dtype=tf.float64),
+        ]
+        pre_rate_t = tf.constant(rate, dtype=tf.float64)
+        post_v_t = tf.constant(post_v, dtype=tf.float64)
+
+        currents, new_state = syn.forward(pre_rate_t, post_v_t, state, dt)
+
+        # Ручной numpy-эталон с клампленными tau (как в derivatives()).
+        tau1_c = np.maximum(tau1, 1e-6)
+        tau2_c = np.maximum(tau2, 1e-6)
+        s_input = pconn * (rate[0][:, None] / 1000.0)  # [n_pre, n_post]
+        d_new_ref = d0 + dt * (s_input - g0 - (tau1_c + tau2_c) * d0) / (
+            tau1_c * tau2_c
+        )
+        g_new_ref = g0 + dt * d_new_ref
+
+        for t in new_state + [currents["I_syn"], currents["g_syn"]]:
+            assert np.all(np.isfinite(t.numpy())), "forward() должен быть конечен"
+
+        np.testing.assert_allclose(
+            new_state[0].numpy()[0], g_new_ref, rtol=1e-12, atol=1e-12
+        )
+        np.testing.assert_allclose(
+            new_state[1].numpy()[0], d_new_ref, rtol=1e-12, atol=1e-12
+        )
+
 
 class TestSecondOrderForward:
     """Tests for SecondOrderSynapse forward() (semi-implicit Euler of the ODE)."""
@@ -395,6 +451,61 @@ class TestSecondOrderForward:
             ref_currents["g_syn"].numpy(),
             rtol=1e-12,
             atol=1e-12,
+        )
+
+    def test_second_order_forward_clamps_tiny_tau(self):
+        """forward() клампит tau к 1e-6 (согласовано с derivatives()).
+
+        tau1=0.0 → результат конечен и совпадает с ручным полу-неявным
+        шагом Эйлера, где tau клампятся к 1e-6.
+        """
+        neuraltide.config.set_dtype(tf.float64)
+        n_pre, n_post = 2, 3
+        dt = 0.1
+        g0 = np.array([[0.20, 0.05, 0.10], [0.00, 0.30, 0.15]], dtype=np.float64)
+        dg0 = np.array(
+            [[0.010, -0.020, 0.030], [0.005, 0.000, 0.020]], dtype=np.float64
+        )
+        rate = np.array([[120.0, 80.0]], dtype=np.float64)  # [1, n_pre], Гц
+        post_v = np.array([[-65.0, -50.0, -70.0]], dtype=np.float64)
+        pconn = np.full((n_pre, n_post), 0.7)
+        tau1 = np.zeros((n_pre, n_post))  # экстремально малый time constant
+        tau2 = np.full((n_pre, n_post), 10.0)
+        params = {
+            "gsyn_max": np.full((n_pre, n_post), 0.5),
+            "tau1": tau1,
+            "tau2": tau2,
+            "pconn": pconn,
+            "e_r": np.full((n_pre, n_post), 1.0),
+        }
+        syn = SecondOrderSynapse(n_pre=n_pre, n_post=n_post, dt=dt, params=params)
+
+        state = [
+            tf.constant(g0[None], dtype=tf.float64),
+            tf.constant(dg0[None], dtype=tf.float64),
+        ]
+        pre_rate_t = tf.constant(rate, dtype=tf.float64)
+        post_v_t = tf.constant(post_v, dtype=tf.float64)
+
+        currents, new_state = syn.forward(pre_rate_t, post_v_t, state, dt)
+
+        # Ручной numpy-эталон с клампленными tau (как в derivatives()).
+        tau1_c = np.maximum(tau1, 1e-6)
+        tau2_c = np.maximum(tau2, 1e-6)
+        s_input = pconn * (rate[0][:, None] / 1000.0)  # [n_pre, n_post]
+        dg_new_ref = dg0 + dt * (s_input - (tau1_c + tau2_c) * dg0 - g0) / (
+            tau1_c * tau2_c
+        )
+        g_new_ref = g0 + dt * dg_new_ref
+
+        for t in new_state + [currents["I_syn"], currents["g_syn"]]:
+            assert np.all(np.isfinite(t.numpy())), "forward() должен быть конечен"
+
+        np.testing.assert_allclose(
+            new_state[0].numpy()[0], g_new_ref, rtol=1e-12, atol=1e-12
+        )
+        np.testing.assert_allclose(
+            new_state[1].numpy()[0], dg_new_ref, rtol=1e-12, atol=1e-12
         )
 
 
