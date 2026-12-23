@@ -236,10 +236,6 @@ split-режиме ROS2 делает substepping внутри популяций
   `local_error`, аккумулятор не изменяется и `stability_loss == 0`
   (независимо от `stability_penalty_weight`); штрафы за стабильность и их
   градиенты — только в split-режиме;
-- аналитический adjoint (`use_analytical_adjoint=True`) в network-режиме
-  не поддержан (`NotImplementedError`); discrete adjoint и BPTT работают
-  в обоих режимах — solver захватывает `network.integration_mode` и
-  дифференцирует ровно тот шаг, который сделан в прямом прогоне;
 - `InputPopulation` внутри полного scan не поддержан (в обоих режимах) — внешние входы объявляются через `NetworkGraph.declare_input()`;
 - `BrunelFokkerPlanck` интегрируется в split-режиме Euler/Heun (ν-буфер
   задержки точен для Эйлера); network-wide режим для неё не предназначен.
@@ -254,7 +250,6 @@ split-режиме ROS2 делает substepping внутри популяций
 | ROS2 на жёсткой связанной задаче | substepping популяций, синапсы явные | устойчив (полный J) |
 | Относительная стоимость шага | базовая | выше (полный joint RHS на каждой стадии; ROS2 — плотный [D, D] solve) |
 | `stability_loss` | оценка локальной ошибки | 0 (не оценивается) |
-| Analytical adjoint | поддержан | `NotImplementedError` |
 | Discrete adjoint / BPTT | поддержаны | поддержаны |
 | Интеграторы | все | Euler, Heun, RK4, Rosenbrock |
 

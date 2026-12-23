@@ -897,6 +897,18 @@ class StabilityPenalty:
 class AdjointSolver:
 ```
 
+Дискретный adjoint для вычисления градиентов.
+
+**Конструктор**:
+```python
+AdjointSolver(network, integrator=None)
+```
+
+- `network`: экземпляр `NetworkRNN`; `integrator` по умолчанию —
+  интегратор сети. Solver захватывает `network.integration_mode` и
+  дифференцирует ровно тот шаг, который сделан в прямом прогоне
+  (split и network-wide).
+
 **Методы**:
 - `compute_gradients(t_sequence, inputs, target, loss_fn) -> Tuple[List, List, NetworkOutput]`
 

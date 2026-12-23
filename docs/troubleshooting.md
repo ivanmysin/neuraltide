@@ -129,11 +129,9 @@
   `bootstrap_experiments`, `parameter_ensemble` по нескольким прогонам и
   `predictive_intervals`.
 - **Дополнительные ограничения режимов.** В режиме `integration_mode='network'`
-  не оценивается `stability_loss` (всегда 0) и не поддерживается аналитический
-  adjoint (`AdjointSolver` с `use_analytical_adjoint=True` поднимет
-  `NotImplementedError`) — там доступен только дискретный adjoint/BPTT; сами
-  интеграторы `AdaptiveRKIntegrator`, `IMEXEulerIntegrator` и
-  `ExponentialEulerIntegrator` в network-режиме не работают (поддерживают
+  не оценивается `stability_loss` (всегда 0) — там доступен только дискретный
+  adjoint/BPTT; сами интеграторы `AdaptiveRKIntegrator`, `IMEXEulerIntegrator`
+  и `ExponentialEulerIntegrator` в network-режиме не работают (поддерживают
   `EulerIntegrator`, `HeunIntegrator`, `RK4Integrator`, `RosenbrockIntegrator`).
   Балансировка компонент цели (`balanced_train`, `pcgrad_project`,
   `cagrad_project`) работает только с BPTT-градиентами.

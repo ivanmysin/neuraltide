@@ -109,7 +109,7 @@ class TsodyksMarkramSynapse(SynapseModel):
         Differential equations:
             dA/dt = -A/tau_d + U * R * s_input
             dU/dt = -U/tau_f + Uinc * (1 - U) * s_input
-            dR/dt = (1 - R)/tau_r - U * R * s_input
+            dR/dt = (1 - R - A)/tau_r - U * R * s_input
 
         where s_input = pconn * firing_probability (converted to rate)
         """

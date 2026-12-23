@@ -281,7 +281,7 @@ NetworkRNN(
   на связанной сети. Требует `integrator.supports_network_step=True`
   (Euler/Heun/RK4/Rosenbrock; AdaptiveRK/IMEX/Exponential бросят
   `ValueError`). Ограничения режима: `stability_loss` равен 0 (не
-  оценивается), аналитический adjoint не поддержан (только discrete/BPTT).
+  оценивается); градиенты (BPTT / discrete adjoint) поддержаны.
 
 Режим задаётся один раз в конструкторе и един на весь прогон. Форматы
 `final_state` и `initial_state` (плоские списки `(pop_states, syn_states)`)
