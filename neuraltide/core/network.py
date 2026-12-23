@@ -6,7 +6,7 @@ import tensorflow as tf
 import neuraltide
 import neuraltide.config
 from neuraltide.core.base import PopulationModel, SynapseModel
-from neuraltide.core.types import StateList, TensorType
+from neuraltide.core.types import StateList, TensorType, zero_width_inputs
 from neuraltide.integrators.base import BaseIntegrator
 
 
@@ -795,10 +795,7 @@ class NetworkRNN(tf.keras.layers.Layer):
         сигнатуры.
         """
         if inputs is None:
-            inputs = tf.zeros(
-                [tf.shape(t_sequence)[0], tf.shape(t_sequence)[1], 0],
-                dtype=self._scan_dtype,
-            )
+            inputs = zero_width_inputs(t_sequence, self._scan_dtype)
         return self._scan_compiled(t_sequence, init_pop, init_syn, inputs)
 
     def _scan_forward_impl(
@@ -1073,7 +1070,6 @@ class NetworkRNN(tf.keras.layers.Layer):
             t_sequence = tf.cast(t_sequence, self._scan_dtype)
 
         batch = tf.shape(t_sequence)[0]
-        T = tf.shape(t_sequence)[1]
         if inputs is None:
             if self._graph.total_input_units > 0:
                 raise ValueError(
@@ -1081,7 +1077,7 @@ class NetworkRNN(tf.keras.layers.Layer):
                     f"declared inputs ({self._graph._input_names}) "
                     f"but no inputs provided."
                 )
-            inputs = tf.zeros([batch, T, 0], dtype=self._scan_dtype)
+            inputs = zero_width_inputs(t_sequence, self._scan_dtype)
         else:
             expected_last = self._graph.total_input_units
             if inputs.shape[-1] != expected_last:

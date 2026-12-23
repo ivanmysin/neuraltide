@@ -164,13 +164,19 @@ def _bounds_array(bound, numel: int, name: str) -> np.ndarray | None:
     Граница min/max записи как float64-вектор формы (numel,).
 
     bound — скаляр, список (в т.ч. Keras TrackedList из MinMaxConstraint)
-    или массив; несовместимая с numel длина списка -> ValueError от
-    np.broadcast_to.
+    или массив; несовместимая с numel длина списка -> ValueError с именем
+    записи и числами (длина границы vs размер записи).
     """
     if bound is None:
         return None
     arr = np.asarray(bound, dtype=np.float64).reshape(-1)
-    return np.broadcast_to(arr, (numel,))
+    try:
+        return np.broadcast_to(arr, (numel,))
+    except ValueError as exc:
+        raise ValueError(
+            f"sample_phi0s: границы записи '{name}': длина {arr.size} "
+            f"несовместима с размером записи {numel}."
+        ) from exc
 
 
 def sample_phi0s(
@@ -272,7 +278,7 @@ def sample_phi0s(
             if np.any(lo <= 0.0):
                 raise ValueError(
                     f"sample_phi0s: log_uniform для '{name}' требует min > 0, "
-                    f"получен min={lo}."
+                    f"получен min={np.asarray(lo).ravel().tolist()}."
                 )
             theta = np.exp(np.log(lo) + u * (np.log(hi) - np.log(lo)))
             phi[:, sl] = _inverse_numpy(entry, theta)

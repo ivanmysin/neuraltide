@@ -37,7 +37,7 @@ from neuraltide.core.network import (
     get_firing_rates,
     unpack_state,
 )
-from neuraltide.core.types import StateList, TensorType
+from neuraltide.core.types import StateList, TensorType, zero_width_inputs
 from neuraltide.integrators.base import BaseIntegrator
 from neuraltide.training.losses import BaseLoss, CompositeLoss
 
@@ -122,10 +122,7 @@ class AdjointSolver(tf.Module):
             t_sequence = t_sequence[:, :, tf.newaxis]
 
         if inputs is None:
-            inputs = tf.zeros(
-                [tf.shape(t_sequence)[0], tf.shape(t_sequence)[1], 0],
-                dtype=neuraltide.config.get_dtype(),
-            )
+            inputs = zero_width_inputs(t_sequence, neuraltide.config.get_dtype())
 
         batch_size = int(t_sequence.shape[0])
 
@@ -426,10 +423,7 @@ class AdjointSolver(tf.Module):
             t_sequence = t_sequence[:, :, tf.newaxis]
 
         if inputs is None:
-            inputs = tf.zeros(
-                [tf.shape(t_sequence)[0], tf.shape(t_sequence)[1], 0],
-                dtype=neuraltide.config.get_dtype(),
-            )
+            inputs = zero_width_inputs(t_sequence, neuraltide.config.get_dtype())
 
         output, _, state_info = self.forward_pass(
             t_sequence, inputs, initial_state=initial_state

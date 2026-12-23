@@ -310,6 +310,22 @@ class TestSamplePhi0s:
         with pytest.raises(ValueError, match="min > 0"):
             sample_phi0s(space, 2, log_uniform=["noise/sigma"])
 
+    def test_incompatible_list_bounds_error_mentions_entry(self):
+        # Списочная граница несовместимой длины (min=[0.1, 0.2] для записи
+        # с numel=1) -> ValueError с именем записи и числами в сообщении.
+        space = ParameterSpace()
+        space.add_entry(
+            ParameterEntry(
+                full_name="noise/sigma",
+                shape=[1],
+                min=[0.1, 0.2],
+                max=1.0,
+                group="noise",
+            )
+        )
+        with pytest.raises(ValueError, match="noise/sigma"):
+            sample_phi0s(space, 2)
+
     def test_mixed_space_non_trainable_not_sampled(self, l0_problem):
         # Ручная non-trainable запись реестра: размерность φ не меняет,
         # не семплируется и в предупреждение о неограниченных не попадает.
