@@ -158,6 +158,20 @@ def _unbounded_scale(center: np.ndarray) -> np.ndarray:
     return 0.5 * np.maximum(np.abs(center), 1.0)
 
 
+def _bounds_array(bound, numel: int, name: str) -> Optional[np.ndarray]:
+    """
+    Граница min/max записи как float64-вектор формы (numel,).
+
+    bound — скаляр, список (в т.ч. Keras TrackedList из MinMaxConstraint)
+    или массив; несовместимая с numel длина списка -> ValueError от
+    np.broadcast_to.
+    """
+    if bound is None:
+        return None
+    arr = np.asarray(bound, dtype=np.float64).reshape(-1)
+    return np.broadcast_to(arr, (numel,))
+
+
 def sample_phi0s(
     space: ParameterSpace,
     n: int,
@@ -176,9 +190,10 @@ def sample_phi0s(
     размерность φ не меняют и никак не семплируются. Семантика по записям:
 
     - ограниченные записи (min и max заданы): равномерный сэмплинг theta в
-      физических границах, затем transform.inverse -> phi. Записи из
-      log_uniform семплируются лог-равномерно внутри положительных границ
-      (требуются конечные min > 0 и max);
+      физических границах, затем transform.inverse -> phi. min/max записи
+      могут быть скалярами или списками (приводятся к векторам numel).
+      Записи из log_uniform семплируются лог-равномерно внутри положительных
+      границ (требуются конечные min > 0 и max);
     - неограниченные (в т.ч. частично ограниченные) записи: гауссов сэмплинг
       phi ~ N(current_phi, scale), scale = 0.5 * max(|current_phi|, 1) —
       с предупреждением UserWarning, перечисляющим такие записи.
@@ -240,13 +255,20 @@ def sample_phi0s(
         sl = slice(start, start + numel)
         u = np.clip(unit[:, sl], _UNIT_EPS, 1.0 - _UNIT_EPS)
         lo, hi = entry.min, entry.max
+        lo = _bounds_array(lo, numel, name)
+        hi = _bounds_array(hi, numel, name)
         if name in log_set:
-            if lo is None or hi is None or not np.isfinite(lo) or not np.isfinite(hi):
+            if (
+                lo is None
+                or hi is None
+                or not np.all(np.isfinite(lo))
+                or not np.all(np.isfinite(hi))
+            ):
                 raise ValueError(
                     f"sample_phi0s: log_uniform для '{name}' требует конечных "
                     "границ min/max."
                 )
-            if lo <= 0.0:
+            if np.any(lo <= 0.0):
                 raise ValueError(
                     f"sample_phi0s: log_uniform для '{name}' требует min > 0, "
                     f"получен min={lo}."

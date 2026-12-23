@@ -23,6 +23,8 @@ import json
 import numpy as np
 import pytest
 
+from neuraltide.core.network import NetworkGraph, NetworkRNN
+from neuraltide.integrators import EulerIntegrator
 from neuraltide.optimization import ParameterEntry, ParameterSpace
 from neuraltide.optimization.local import minimize_lbfgsb
 from neuraltide.optimization.results import (
@@ -36,6 +38,50 @@ from neuraltide.optimization.strategies import (
     subset_continuation,
 )
 from neuraltide.optimization.transforms import IdentityTransform
+from neuraltide.populations import WilsonCowan
+from neuraltide.synapses import StaticSynapse
+
+
+def _build_list_bounds_space() -> ParameterSpace:
+    """
+    ParameterSpace с trainable-записями, у которых min/max заданы списками
+    (реальный путь params -> MinMaxConstraint -> ParameterEntry; в entry.min
+    попадает list/TrackedList, а не скаляр).
+    """
+    pop = WilsonCowan(
+        dt=0.5,
+        params={
+            "tau": {"value": [8.0], "trainable": True, "min": [1.0], "max": [50.0]},
+            "a": 1.0,
+            "theta": 0.0,
+            "w": 0.2,
+            "I_ext": 0.8,
+            "max_rate": 100.0,
+        },
+        name="exc",
+    )
+    syn = StaticSynapse(
+        n_pre=1,
+        n_post=1,
+        dt=0.5,
+        params={
+            "gsyn_max": {
+                "value": [[0.5]],
+                "trainable": True,
+                "min": [0.01],
+                "max": [1.0],
+            },
+            "pconn": [[1.0]],
+            "e_r": 0.0,
+        },
+        name="in->exc",
+    )
+    graph = NetworkGraph(dt=0.5)
+    graph.declare_input("in", n_units=1)
+    graph.add_population("exc", pop)
+    graph.add_synapse("in->exc", syn, src="in", tgt="exc")
+    network = NetworkRNN(graph, EulerIntegrator())
+    return ParameterSpace.from_network(network)
 
 
 def _add_non_trainable_entry(space: ParameterSpace, name: str = "noise/sigma") -> str:
@@ -285,6 +331,26 @@ class TestSamplePhi0s:
         _add_non_trainable_entry(space)
         with pytest.raises(ValueError, match="non-trainable"):
             sample_phi0s(space, 2, log_uniform=["noise/sigma"])
+
+    @pytest.mark.parametrize("method", ["sobol", "lhs", "random"])
+    @pytest.mark.parametrize("use_log_uniform", [False, True])
+    def test_sample_phi0s_list_bounds(self, method, use_log_uniform):
+        # Регрессия (спека §8): trainable-запись со списочными min/max
+        # (TrackedList в MinMaxConstraint) — обе ветки сэмплирования
+        # (равномерная и log_uniform) не падают и держат границы.
+        space = _build_list_bounds_space()
+        entry = space.phi_entries["in->exc/gsyn_max"]
+        assert not np.isscalar(entry.min) and not np.isscalar(entry.max)
+        log_uniform = ["in->exc/gsyn_max"] if use_log_uniform else None
+        phi = sample_phi0s(space, 16, method=method, seed=3, log_uniform=log_uniform)
+        assert phi.shape == (16, space.size)
+        assert np.all(np.isfinite(phi))
+        for row in phi:
+            theta = space.unpack(row)
+            tau = float(np.asarray(theta["exc/tau"]).reshape(-1)[0])
+            gsyn = float(np.asarray(theta["in->exc/gsyn_max"]).reshape(-1)[0])
+            assert 1.0 <= tau <= 50.0
+            assert 0.01 <= gsyn <= 1.0
 
 
 # ---------------------------------------------------------------------------
