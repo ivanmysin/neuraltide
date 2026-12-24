@@ -377,6 +377,14 @@ class CalibrationProblem:
             ядра лениво. Ключ кэша ядер — id объектов (задача держит
             ссылки); мутирование objective по месту ядром не
             отслеживается.
+        jit_compile: если True (требует compiled=True), ядра eval_core/
+            grad_core компилируются через XLA (tf.function(jit_compile=
+            True)). По умолчанию выключено. Ограничения XLA на градиент
+            те же, что у NetworkRNN/Trainer (см. docs/optimization.md):
+            градиент под XLA не компилируется для AdaptiveRKIntegrator и
+            ExponentialEulerIntegrator — падение InvalidArgumentError при
+            первом вызове value_and_gradient (ранняя валидация, как и у
+            NetworkRNN, не делается).
 
     Счётчики n_forward / n_gradient и накопленный wall_time хранятся в
     разделяемом self._counters и копируются в каждый Evaluation.
@@ -395,6 +403,7 @@ class CalibrationProblem:
         compiled: bool = False,
         chunk_length: int | None = None,
         chunk_grad: str = "checkpointed",
+        jit_compile: bool = False,
     ):
         if grad_mode not in _GRAD_MODES:
             raise ValueError(
@@ -433,10 +442,11 @@ class CalibrationProblem:
         self.compiled = bool(compiled)
         self.chunk_length = chunk_length
         self.chunk_grad = chunk_grad
+        self.jit_compile = bool(jit_compile)
         # Кэш compiled-ядер: ключ (experiment, id(objective), id(t),
-        # id(inputs), chunk_length, chunk_grad) — см. _get_compiled_core.
-        # Начальное состояние протокола — аргумент ядра, материализуется
-        # при каждом вызове.
+        # id(inputs), chunk_length, chunk_grad, jit_compile) — см.
+        # _get_compiled_core. Начальное состояние протокола — аргумент
+        # ядра, материализуется при каждом вызове.
         self._core_cache: dict[Any, _CompiledCore] = {}
 
         self._counters: dict[str, Any] = {
@@ -591,6 +601,7 @@ class CalibrationProblem:
             id(inputs),
             self.chunk_length,
             self.chunk_grad,
+            self.jit_compile,
         )
         core = self._core_cache.get(key)
         if core is None:
@@ -604,6 +615,7 @@ class CalibrationProblem:
                 grad_mode=self.grad_mode,
                 chunk_length=self.chunk_length,
                 chunk_grad=self.chunk_grad,
+                jit_compile=self.jit_compile,
             )
             core.build()
             self._core_cache[key] = core
@@ -837,6 +849,7 @@ class CalibrationProblem:
             "compiled": self.compiled,
             "chunk_length": self.chunk_length,
             "chunk_grad": self.chunk_grad,
+            "jit_compile": self.jit_compile,
         }
         kwargs.update(overrides)
         view = CalibrationProblem(**kwargs)
@@ -1074,6 +1087,9 @@ class MultiExperimentProblem:
             — eager-сложение тензоров снаружи (d/dφ Σ = Σ d/dφ);
             начальное состояние эксперимента — аргумент ядра
             (in-place смена exp.initial_state отражается немедленно).
+        jit_compile: если True (требует compiled=True), ядра компилируются
+            через XLA (см. CalibrationProblem); ограничения XLA на градиент
+            те же, что у NetworkRNN/Trainer.
         vectorize: если True, обучающие эксперименты прогоняются ОДНИМ
             батч-прогоном сети (этап 3): требуются одинаковые длины T и
             согласованный профиль входов (None у всех / тензоры одинаковой
@@ -1116,6 +1132,7 @@ class MultiExperimentProblem:
         vectorize: bool = False,
         chunk_length: int | None = None,
         chunk_grad: str = "checkpointed",
+        jit_compile: bool = False,
     ):
         if grad_mode not in _GRAD_MODES:
             raise ValueError(
@@ -1203,10 +1220,12 @@ class MultiExperimentProblem:
             "wall_time": 0.0,
         }
         self.compiled = bool(compiled)
+        self.jit_compile = bool(jit_compile)
         # Кэш compiled-ядер: ключ (experiment_name, id(objective), id(t),
-        # id(inputs)) — та же семантика, что у
-        # CalibrationProblem._get_compiled_core. Начальное состояние
-        # эксперимента — аргумент ядра, материализуется при каждом вызове.
+        # id(inputs), chunk_length, chunk_grad, jit_compile) — та же
+        # семантика, что у CalibrationProblem._get_compiled_core.
+        # Начальное состояние эксперимента — аргумент ядра, материализуется
+        # при каждом вызове.
         self._core_cache: dict[Any, _CompiledCore] = {}
         self.chunk_length = chunk_length
         self.chunk_grad = chunk_grad
@@ -1305,6 +1324,7 @@ class MultiExperimentProblem:
             ),
             self.chunk_length,
             self.chunk_grad,
+            self.jit_compile,
         )
         core = self._vcore_cache.get(key)
         if core is None:
@@ -1321,6 +1341,7 @@ class MultiExperimentProblem:
                 ),
                 chunk_length=self.chunk_length,
                 chunk_grad=self.chunk_grad,
+                jit_compile=self.jit_compile,
             )
             core.build()
             self._vcore_cache[key] = core
@@ -1472,6 +1493,7 @@ class MultiExperimentProblem:
             id(exp.inputs),
             self.chunk_length,
             self.chunk_grad,
+            self.jit_compile,
         )
         core = self._core_cache.get(key)
         if core is None:
@@ -1485,6 +1507,7 @@ class MultiExperimentProblem:
                 grad_mode=self.grad_mode,
                 chunk_length=self.chunk_length,
                 chunk_grad=self.chunk_grad,
+                jit_compile=self.jit_compile,
             )
             core.build()
             self._core_cache[key] = core

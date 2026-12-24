@@ -724,7 +724,11 @@ size»). `run_eagerly=True` и `jit_compile=True` несовместимы (Valu
 (`time_slice` / `with_objective` / `with_inputs` / `with_initial_state`)
 создают новые ядра лениво; явное `initial_state` протокола — аргумент
 ядра, in-place смена отражается немедленно; мутирование objective по
-месту ядром не отслеживается.
+месту ядром не отслеживается. Флаг `jit_compile=True` дополнительно
+компилирует ядра через XLA; ограничения XLA на градиент те же, что у
+Keras-пути (см. выше — `AdaptiveRKIntegrator` / `ExponentialEulerIntegrator`
+падают InvalidArgumentError при первом вызове; ранняя валидация не
+делается). Флаг входит в ключ кэша ядер и наследуется view-хелперами.
 
 **Когда включать.** Длинные горизонты T и много итераций (L-BFGS-B,
 DE, мультистарт): compiled/jit убирают Python-оверхед за итерацию

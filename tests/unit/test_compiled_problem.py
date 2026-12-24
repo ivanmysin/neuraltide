@@ -15,14 +15,20 @@ import pytest
 import tensorflow as tf
 
 import neuraltide.config
+from neuraltide.core.network import NetworkGraph, NetworkRNN
+from neuraltide.inputs import ConstantRateGenerator
+from neuraltide.integrators import AdaptiveRKIntegrator
 from neuraltide.optimization import (
     CalibrationProblem,
     Experiment,
     FrozenProblem,
     MultiExperimentProblem,
     ObservationSpec,
+    ParameterSpace,
     ResidualLoss,
 )
+from neuraltide.populations import WilsonCowan
+from neuraltide.synapses import StaticSynapse
 from neuraltide.training import CompositeLoss, MSELoss
 
 RTOL = 1e-5
@@ -246,6 +252,132 @@ def _build_multi_pair(l0_factory, with_exp_x0=True):
         net_c, space_c, [exp1, exp2], grad_mode="chain", compiled=True
     )
     return prob_e, prob_c, space_e
+
+
+class TestCompiledJit:
+    def test_jit_flag_reaches_core_and_cache_key(self, l0_factory):
+        """jit_compile=True доходит до ядра; кэш различает True/False."""
+        net_t, space_t, t_seq, inputs, loss = l0_factory()
+        net_f, space_f, _, _, _ = l0_factory()
+        prob_t = CalibrationProblem(
+            net_t,
+            space_t,
+            t_seq,
+            inputs=inputs,
+            objective=loss,
+            compiled=True,
+            jit_compile=True,
+        )
+        prob_f = CalibrationProblem(
+            net_f,
+            space_f,
+            t_seq,
+            inputs=inputs,
+            objective=loss,
+            compiled=True,
+            jit_compile=False,
+        )
+        rng = np.random.default_rng(15)
+        phi = _phi_from_model(space_t, jitter=0.02, rng=rng)
+        prob_t.value_and_gradient(phi)
+
+        core_t = prob_t._get_compiled_core(
+            objective=loss, t_sequence=t_seq, inputs=inputs
+        )
+        assert core_t._jit_compile is True
+        # Повторный запрос с тем же флагом — тот же объект ядра.
+        core_t2 = prob_t._get_compiled_core(
+            objective=loss, t_sequence=t_seq, inputs=inputs
+        )
+        assert core_t2 is core_t
+        assert len(prob_t._core_cache) == 1
+
+        # Задача-обёртка с другим флагом получает другое ядро.
+        prob_f.value_and_gradient(phi)
+        core_f = prob_f._get_compiled_core(
+            objective=loss, t_sequence=t_seq, inputs=inputs
+        )
+        assert core_f._jit_compile is False
+        assert core_f is not core_t
+
+    def test_jit_gradient_matches_non_jit(self, l0_factory):
+        """float64: loss/grad под XLA совпадают с графовым (без XLA) ядром."""
+        neuraltide.config.set_dtype(tf.float64)
+        net_j, space_j, t_seq, inputs, loss = l0_factory()
+        net_n, space_n, _, _, _ = l0_factory()
+        prob_j = CalibrationProblem(
+            net_j,
+            space_j,
+            t_seq,
+            inputs=inputs,
+            objective=loss,
+            compiled=True,
+            jit_compile=True,
+        )
+        prob_n = CalibrationProblem(
+            net_n,
+            space_n,
+            t_seq,
+            inputs=inputs,
+            objective=loss,
+            compiled=True,
+            jit_compile=False,
+        )
+        rng = np.random.default_rng(16)
+        phi = _phi_from_model(space_j, jitter=0.02, rng=rng)
+        ev_j, g_j = prob_j.value_and_gradient(phi)
+        ev_n, g_n = prob_n.value_and_gradient(phi)
+        assert abs(ev_j.loss - ev_n.loss) < 1e-9
+        assert float(tf.reduce_max(tf.abs(g_j - g_n))) < 1e-8
+
+    def test_jit_incompatible_integrator_raises_or_warns(self):
+        """AdaptiveRK + jit_compile=True: градиент не компилируется под XLA
+        (известное ограничение, см. KNOWN_XLA_GRADIENT_LIMITATIONS в
+        test_graph_mode.py) — естественный пролёт InvalidArgumentError при
+        первом вызове, ранняя валидация не делается (как у NetworkRNN)."""
+        dt = 0.5
+        pop = WilsonCowan(
+            dt=dt,
+            params={
+                "tau": {"value": [8.0], "trainable": True, "min": 1.0, "max": 50.0},
+                "a": 1.0,
+                "theta": 0.0,
+                "w": 0.2,
+                "I_ext": {"value": [0.8], "trainable": True},
+                "max_rate": 100.0,
+            },
+            name="exc",
+        )
+        syn = StaticSynapse(
+            n_pre=1,
+            n_post=1,
+            dt=dt,
+            params={"gsyn_max": [[0.05]], "pconn": [[1.0]], "e_r": 0.0},
+        )
+        graph = NetworkGraph(dt=dt)
+        graph.declare_input("in", n_units=1)
+        graph.add_population("exc", pop)
+        graph.add_synapse("in->exc", syn, src="in", tgt="exc")
+        network = NetworkRNN(graph, AdaptiveRKIntegrator())
+
+        t_seq = tf.constant((np.arange(20, dtype=np.float32) * dt)[None, :, None])
+        gen = ConstantRateGenerator(dt=dt, params={"rate": 10.0})
+        inputs = graph.pack_inputs({"in": gen(t_seq)})
+        target = network(t_seq, inputs=inputs).firing_rates["exc"]
+        loss = _loss(target)
+        space = ParameterSpace.from_network(network)
+        prob = CalibrationProblem(
+            network,
+            space,
+            t_seq,
+            inputs=inputs,
+            objective=loss,
+            compiled=True,
+            jit_compile=True,
+        )
+        phi = np.zeros(prob.size, dtype=np.float32)
+        with pytest.raises(tf.errors.InvalidArgumentError, match="XLA"):
+            prob.value_and_gradient(phi)
 
 
 class TestCompiledMultiExperiment:
