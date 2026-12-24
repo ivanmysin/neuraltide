@@ -1,19 +1,21 @@
 #!/usr/bin/env python
 """
 Бенчмарк G1: диагностика перекомпиляции XLA-ядра при смене φ
-(этап 2 плана .superpowers/sdd/perf_xla_plan, задача 2).
+(этап 2 плана .superpowers/sdd/perf_xla_plan, задача 2) + end-to-end
+ветка minimize_lbfgsb (задача 3, ветка B — вердикт задачи 2:
+перекомпиляция НЕ подтверждена).
 
 Задача: маленькая CalibrationProblem (2 популяции WilsonCowan — exc/inh,
 StaticSynapse от входа к обеим популяциям и inhibitory inh→exc, MSELoss
 по обеим активностям, EulerIntegrator, dt=0.5 мс, float64, T=200),
 compiled=True.
 
-Диагностика: compiled-ядро (eval_core/grad_core) кэшируется задачей по
-(experiment, id(objective), id(t), id(inputs), chunk..., jit_compile) — φ
-в ключ НЕ входит, поэтому φ передаётся аргументом tf.function и повторная
-трассировка не ожидается. Проверяем факт: серия value_and_gradient с
-разными φ — φ₀ (2×), φ₁≠φ₀ (2×), φ₂ (1×) — в двух режимах
-jit_compile=False/True; для каждого вызова замеряем время и число
+Диагностика (по умолчанию): compiled-ядро (eval_core/grad_core) кэшируется
+задачей по (experiment, id(objective), id(t), id(inputs), chunk...,
+jit_compile) — φ в ключ НЕ входит, поэтому φ передаётся аргументом
+tf.function и повторная трассировка не ожидается. Проверяем факт: серия
+value_and_gradient с разными φ — φ₀ (2×), φ₁≠φ₀ (2×), φ₂ (1×) — в двух
+режимах jit_compile=False/True; для каждого вызова замеряем время и число
 трассировок ядра (core.grad_core.experimental_get_tracing_count()).
 
 Важно: режимы строятся на РАЗНЫХ экземплярах сети. Совместное
@@ -21,19 +23,27 @@ jit_compile=False/True; для каждого вызова замеряем вр
 компиляция под XLA градиента того же графа — падает на TF 2.21 (CPU):
 InvalidArgumentError «BroadcastGradientArgs must be a compile-time
 constant» в while_grad (пересечение через общую библиотеку функций
-сети). Поэтому _run_diag принимает фабрику задач, а не саму задачу.
+сети). Поэтому _run_diag и _run_lbfgsb принимают фабрику задач, а не
+саму задачу.
 
 Критерий вердикта: если при jit_compile=True число трассировок >1 после
 серии с разными φ — перекомпиляция XLA-ядра подтверждена на этом dev;
 если след = 1 и повторные вызовы быстрые — не подтверждена. Режим
 jit_compile=False — контроль (обычный tf.function без XLA).
 
+Ветка --lbfgsb: end-to-end прогон minimize_lbfgsb (SciPy, jac=True;
+optimization.local) с бюджетом maxiter (default 20) от одного стартового
+φ₀ в обоих режимах — замер общего wall time, числа итераций/оценок,
+финальной потери и следов ядра после прогона. Тайминг включает первую
+трассировку ядра и XLA-компиляцию (честный «холодный» прогон).
+
 Первый вызов jit-режима компилирует XLA-кластер — это может занять
 минуты; повторные вызовы должны быть быстрыми. Smoke-прогон на
 крошечной задаче — tests/unit/test_calibration_xla_diag.py.
 
 Запуск:
-    python benchmarks/g1_calibration_xla.py
+    python benchmarks/g1_calibration_xla.py            # диагностика
+    python benchmarks/g1_calibration_xla.py --lbfgsb   # + end-to-end L-BFGS-B
 """
 
 import argparse
@@ -49,6 +59,7 @@ from neuraltide.core.network import NetworkGraph, NetworkRNN
 from neuraltide.inputs import ConstantRateGenerator
 from neuraltide.integrators import EulerIntegrator
 from neuraltide.optimization import CalibrationProblem, ParameterSpace
+from neuraltide.optimization.local import minimize_lbfgsb
 from neuraltide.populations import WilsonCowan
 from neuraltide.synapses import StaticSynapse
 from neuraltide.training import MSELoss
@@ -227,6 +238,65 @@ def _print_table(res: dict[str, list[dict]]) -> None:
             )
 
 
+def _run_lbfgsb(problem, maxiter: int = 20) -> dict[str, dict]:
+    """
+    End-to-end прогон minimize_lbfgsb в двух режимах jit_compile.
+
+    Args:
+        problem: фабрика задач — callable(jit_compile: bool) ->
+            CalibrationProblem (compiled=True). Режимы обязаны работать на
+            РАЗНЫХ экземплярах сети (BroadcastGradientArgs-краш TF 2.21,
+            см. модульный docstring).
+        maxiter: бюджет итераций L-BFGS-B (одинаковый в обоих режимах).
+
+    Returns:
+        {'non_jit': row, 'jit': row}, row = {'wall_time_s', 'nit',
+        'nfev', 'njev', 'loss0', 'loss_best', 'sec_per_grad',
+        'tracings'} — wall time от построения задачи до конца прогона,
+        включая первую трассировку ядра и (для jit) XLA-компиляцию
+        (честный «холодный» прогон); 'loss0' — потеря стартового φ₀ из
+        history решателя; 'sec_per_grad' — средняя стоимость оценки
+        потери+градиента (njev; у L-BFGS-B с jac=True nfev == njev);
+        'tracings' — число трассировок grad_core после прогона
+        (вердикт Task 2 end-to-end).
+    """
+    rows = {}
+    for mode, jit_compile in (("non_jit", False), ("jit", True)):
+        t0 = time.perf_counter()
+        task = problem(jit_compile=jit_compile)
+        result = minimize_lbfgsb(task, maxiter=maxiter)
+        elapsed = time.perf_counter() - t0
+        rows[mode] = {
+            "wall_time_s": float(elapsed),
+            "nit": int(result.nit),
+            "nfev": int(result.nfev),
+            "njev": int(result.njev),
+            "loss0": float(result.base.history[0]["loss"]),
+            "loss_best": float(result.base.loss_best),
+            "sec_per_grad": float(elapsed) / max(int(result.njev), 1),
+            "tracings": _core_tracing_count(task),
+        }
+    return rows
+
+
+def _print_lbfgsb_table(res: dict[str, dict]) -> None:
+    print(
+        f"{'режим':>8}{'wall,с':>12}{'nit':>5}{'nfev':>6}{'njev':>6}"
+        f"{'loss0':>10}{'loss_best':>12}{'с/град':>10}{'#трасс.':>9}"
+    )
+    print("-" * 78)
+    for mode in ("non_jit", "jit"):
+        row = res[mode]
+        print(
+            f"{mode:>8}{row['wall_time_s']:>12.3f}{row['nit']:>5d}"
+            f"{row['nfev']:>6d}{row['njev']:>6d}{row['loss0']:>10.4f}"
+            f"{row['loss_best']:>12.6f}{row['sec_per_grad']:>10.3f}"
+            f"{row['tracings']:>9d}"
+        )
+    speedup = res["non_jit"]["wall_time_s"] / max(res["jit"]["wall_time_s"], 1e-9)
+    print(f"\nspeedup non_jit/jit (wall): {speedup:.2f}×")
+
+
 def _verdict(res: dict[str, list[dict]]) -> str:
     """Вердикт по критерию брифа: >1 трассировка при jit → подтверждена."""
     jit_tr = [row["tracings"] for row in res["jit"]]
@@ -247,11 +317,24 @@ def _verdict(res: dict[str, list[dict]]) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="G1: диагностика перекомпиляции XLA-ядра при смене φ, "
-        "CalibrationProblem(compiled=True) × jit_compile."
+        "CalibrationProblem(compiled=True) × jit_compile; флаг --lbfgsb "
+        "добавляет end-to-end прогон minimize_lbfgsb (задача 3, ветка B)."
     )
     parser.add_argument("--seed", type=int, default=23)
     parser.add_argument(
         "--T", type=int, default=200, help="длина протокола (бриф: 200)"
+    )
+    parser.add_argument(
+        "--lbfgsb",
+        action="store_true",
+        help="запустить end-to-end ветку minimize_lbfgsb (20 итераций "
+        "по умолчанию) после диагностики",
+    )
+    parser.add_argument(
+        "--lbfgsb-iters",
+        type=int,
+        default=20,
+        help="бюджет итераций L-BFGS-B в ветке --lbfgsb (default: 20)",
     )
     args = parser.parse_args()
 
@@ -291,6 +374,33 @@ def main() -> None:
         "(φ не входит в ключ кэша ядра — ожидается переиспользование графа)."
     )
     print(f"  Перекомпиляция XLA-ядра при смене φ: {_verdict(res)}")
+
+    if args.lbfgsb:
+        print()
+        print("=" * 78)
+        print(
+            f"G1 (ветка B): end-to-end minimize_lbfgsb, "
+            f"maxiter={args.lbfgsb_iters} (задача 3)"
+        )
+        print("=" * 78)
+        print(
+            "Тайминг включает построение задачи, первую трассировку ядра и "
+            "(для jit) XLA-компиляцию — честный холодный прогон; режимы на "
+            "независимых сетях (BroadcastGradientArgs-краш TF 2.21)."
+        )
+        lres = _run_lbfgsb(factory, maxiter=args.lbfgsb_iters)
+        print()
+        _print_lbfgsb_table(lres)
+        jit_tr = lres["jit"]["tracings"]
+        print(
+            f"\n[следы grad_core после L-BFGS-B]: non_jit "
+            f"{lres['non_jit']['tracings']}, jit {jit_tr} — "
+            + (
+                "перетрассировка при смене φ ПОДТВЕРЖДЕНА end-to-end."
+                if jit_tr > 1
+                else "перекомпиляции нет: след = 1 после всего прогона."
+            )
+        )
 
 
 if __name__ == "__main__":

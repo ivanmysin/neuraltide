@@ -15,7 +15,9 @@ non-jit/jit-задачи через фабрику, прогоняет сери�
 
 import functools
 
-from benchmarks.g1_calibration_xla import _run_diag, build_diag_problem
+import numpy as np
+
+from benchmarks.g1_calibration_xla import _run_diag, _run_lbfgsb, build_diag_problem
 
 N_PHI = 5  # серия брифа: φ₀ (2×), φ₁≠φ₀ (2×), φ₂ (1×)
 
@@ -34,3 +36,19 @@ def test_run_diag_smoke():
         for row in rows:
             assert row["time_s"] > 0.0
             assert row["tracings"] >= 1
+
+
+def test_run_lbfgsb_smoke():
+    """End-to-end ветка на крошечной задаче (maxiter=2): структура строк."""
+    factory = functools.partial(build_diag_problem, T=64)
+
+    res = _run_lbfgsb(factory, maxiter=2)
+
+    assert set(res) == {"non_jit", "jit"}
+    for row in res.values():
+        assert row["wall_time_s"] > 0.0
+        assert row["njev"] >= 1
+        assert row["nfev"] == row["njev"]  # jac=True
+        assert row["loss0"] > row["loss_best"]  # оптимизатор улучшил потерю
+        assert np.isfinite(row["loss_best"])
+        assert row["tracings"] >= 1
