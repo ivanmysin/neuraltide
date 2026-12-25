@@ -1,6 +1,6 @@
 """
-Тесты sensitivities (этап P1): forward JVP и якобиан невязок, checkpointed
-градиент, truncated BPTT.
+Тесты sensitivities (этап P1): forward JVP и якобиан невязок, FD-вариант
+якобиана и guard его стоимости, checkpointed градиент, truncated BPTT.
 
 Сеть — L0-фикстура conftest (WilsonCowan 1 юнит + StaticSynapse от
 ConstantRate; 3 trainable-параметра). Все проверки чувствительностей —
@@ -12,6 +12,11 @@ ConstantRate; 3 trainable-параметра). Все проверки чувс�
 - residual_jacobian: DTO, shape, счётчики (n+1 прогонов — экономия
   относительно прежних 2n), эквивалентность построению по столбцам через
   публичный residual_jvp, guard max_params;
+- guard стоимости residual_jacobian (n·T·B): UserWarning при превышении
+  порога, тишина при типичной малой задаче (оба — через monkeypatch
+  порога);
+- residual_jacobian_fd: согласие с forward-якобианом до rtol 1e-4,
+  эквивалентность разбивок param_chunks, счётчики (2n+1 прогонов);
 - residual_jvp: TypeError при objective без residual-интерфейса;
 - tensor-backed запись начального состояния (x0) в JVP/якобиане;
 - checkpointed grad == plain BPTT (allclose 1e-6), число сегментов,
@@ -19,6 +24,8 @@ ConstantRate; 3 trainable-параметра). Все проверки чувс�
 - truncated_bptt: снижение free_run_loss, записанные final_loss /
   free_run_loss, изменение поведения при warm_steps > 0.
 """
+
+import warnings
 
 import numpy as np
 import pytest
@@ -37,6 +44,7 @@ from neuraltide.optimization.sensitivities import (
     CheckpointedGradient,
     TruncatedResult,
     residual_jacobian,
+    residual_jacobian_fd,
     residual_jvp,
     truncated_bptt,
     value_and_gradient_checkpointed,
@@ -198,6 +206,82 @@ class TestResidualJacobian:
             problem_f64, phi, max_params=problem_f64.size - 1, force=True
         )
         assert result.J.shape[1] == problem_f64.size
+
+    def test_cost_guard_warns_above_threshold(self, problem_f64, monkeypatch):
+        """Превышение n·T·B над порогом → UserWarning с рекомендацией FD."""
+        phi = _perturbed_phi(problem_f64)
+        # L0: n=3, T=60, B=1 → cost=180; порог ниже cost.
+        monkeypatch.setattr(sensitivities, "_JACOBIAN_COST_WARN_THRESHOLD", 100)
+        with pytest.warns(UserWarning, match="residual_jacobian_fd"):
+            residual_jacobian(problem_f64, phi)
+
+    def test_cost_guard_silent_below_threshold(self, problem_f64, monkeypatch):
+        """Под порогом — без предупреждения (дефолтное поведение малых задач)."""
+        phi = _perturbed_phi(problem_f64)
+        monkeypatch.setattr(sensitivities, "_JACOBIAN_COST_WARN_THRESHOLD", 10**9)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            residual_jacobian(problem_f64, phi)
+        assert not any(
+            "n·T·B" in str(w.message) and "residual_jacobian" in str(w.message)
+            for w in caught
+        )
+
+
+class TestResidualJacobianFD:
+    """FD-вариант якобиана: согласие с forward-JVP, DTO, param_chunks."""
+
+    def test_fd_matches_forward_jacobian(self, problem_f64):
+        phi = _perturbed_phi(problem_f64, seed=12)
+        fwd = residual_jacobian(problem_f64, phi)
+        n_forward0 = problem_f64.n_forward
+        fd = residual_jacobian_fd(problem_f64, phi)
+
+        assert isinstance(fd, JacobianResult)
+        assert fd.method == "fd"
+        assert fd.J.shape == fwd.J.shape
+        # Согласие до rtol 1e-4 — FD приближение (погрешность усекания O(h²)).
+        rel = np.linalg.norm(fd.J - fwd.J) / max(np.linalg.norm(fwd.J), 1e-12)
+        assert rel < 1e-4
+        assert np.allclose(fd.r, fwd.r, atol=1e-12)
+        assert fd.loss == pytest.approx(0.5 * float(fd.r @ fd.r), rel=1e-12)
+        assert np.allclose(fd.phi, phi, atol=1e-12)
+        # likelihood_scale — единый контракт DTO с forward-вариантом.
+        assert fd.likelihood_scale is not None
+        assert np.allclose(fd.likelihood_scale, fwd.likelihood_scale)
+        # 1 оценка в точке + 2n разностных прогонов.
+        n = problem_f64.size
+        assert fd.n_forward == problem_f64.n_forward - n_forward0
+        assert fd.n_forward == 2 * n + 1
+        assert fd.wall_time >= 0.0
+
+    def test_param_chunks_equivalent(self, problem_f64):
+        """Разбивка параметров на группы не меняет результат."""
+        phi = _perturbed_phi(problem_f64, seed=13)
+        whole = residual_jacobian_fd(problem_f64, phi)
+        by_one = residual_jacobian_fd(problem_f64, phi, param_chunks=1)
+        explicit = residual_jacobian_fd(problem_f64, phi, param_chunks=[[0, 2], [1]])
+        assert np.allclose(by_one.J, whole.J, rtol=1e-10, atol=1e-12)
+        assert np.allclose(explicit.J, whole.J, rtol=1e-10, atol=1e-12)
+        assert np.allclose(by_one.r, whole.r, atol=1e-12)
+
+    def test_rel_step(self, problem_f64):
+        """rel_step масштабирует шаг по |φ| и сохраняет согласие с forward."""
+        phi = _perturbed_phi(problem_f64, seed=14)
+        fwd = residual_jacobian(problem_f64, phi)
+        fd = residual_jacobian_fd(problem_f64, phi, rel_step=1e-6)
+        rel = np.linalg.norm(fd.J - fwd.J) / max(np.linalg.norm(fwd.J), 1e-12)
+        assert rel < 1e-3
+
+    def test_validation(self, problem_f64):
+        phi = _perturbed_phi(problem_f64)
+        with pytest.raises(ValueError, match="rel_step"):
+            residual_jacobian_fd(problem_f64, phi, rel_step=0.0)
+        with pytest.raises(ValueError, match="param_chunks"):
+            residual_jacobian_fd(problem_f64, phi, param_chunks=0)
+        with pytest.raises(ValueError, match="param_chunks"):
+            # Пропущен индекс 1.
+            residual_jacobian_fd(problem_f64, phi, param_chunks=[[0, 2]])
 
 
 def _mixed_problem_f64(l0_factory) -> CalibrationProblem:

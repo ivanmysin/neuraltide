@@ -340,11 +340,13 @@ result = dt_continuation(
 ```python
 from neuraltide.optimization import (
     residual_jacobian,
+    residual_jacobian_fd,
     value_and_gradient_checkpointed,
     truncated_bptt,
 )
 
 jac = residual_jacobian(problem, phi_best)  # JacobianResult (J, r, loss)
+jac_fd = residual_jacobian_fd(problem, phi_best)  # то же через FD, method='fd'
 ckpt = value_and_gradient_checkpointed(problem, phi0, segment_length=100)
 tb = truncated_bptt(
     problem, phi0, tf.keras.optimizers.Adam(0.05), horizon=100, epochs=3
@@ -358,7 +360,21 @@ print(tb.free_run_loss)  # обязательный полный прогон п
   якобиан невязок по столбцам через n unit-JVP; невязки считаются один раз
   и переиспользуются для всех столбцов, поэтому стоимость — n+1 прямых
   прогонов (а не 2n); при `n > max_params` без `force` — `ValueError` с
-  честной оценкой стоимости и альтернативами;
+  честной оценкой стоимости и альтернативами. При оценке стоимости
+  `n·T·B >= 10⁴` (порог `_JACOBIAN_COST_WARN_THRESHOLD`; калибровка
+  ~4–10 мс на единицу на CPU/float64/eager) — одноразовый `UserWarning`:
+  метод валиден, но ожидание — десятки секунд и более (tangенты живут на
+  каждом шаге скана; эскалация 142/T=1000/B=4 — >1 ч, см.
+  `tests/crashers/repro_jacobian.py`);
+- `residual_jacobian_fd(problem, phi, *, rel_step=None, param_chunks=None)`
+  — тот же `JacobianResult` центральными конечными разностями через
+  `problem.residual` (2n+1 прогонов, `method='fd'`): без forwardprop и
+  тангентов на шагах скана, поэтому устойчив на больших задачах, где
+  forward-вариант непригоден по скорости; шаг h dtype-aware (float64:
+  1e-5, float32: 1e-3) или `rel_step · max(|φ_i|, 1)`; `param_chunks`
+  (int — размер группы, или список групп индексов) обрабатывает параметры
+  группами для контроля памяти, результат от разбивки не зависит. На малой
+  задаче в float64 FD и forward-якобиан согласованы до ~1e-4;
 - `value_and_gradient_checkpointed` — сегментный прогон с переносом
   final_state и checkpointing (`tf.recompute_grad` при подтверждённом probe,
   иначе ручной `tf.custom_gradient` fallback); градиент совпадает с plain BPTT;

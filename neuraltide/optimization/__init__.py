@@ -22,9 +22,11 @@ neuraltide.optimization — слой калибровки поверх моде�
 - diagnostics: FD/Taylor/dot-product/dt/dtype проверки градиентов;
 - local: SciPy-адаптеры minimize_lbfgsb / least_squares (TRF/LM) поверх
   CalibrationProblem;
-- sensitivities: residual_jvp / residual_jacobian (forward sensitivities),
-  value_and_gradient_checkpointed (сегментный прогон + checkpointing),
-  truncated_bptt (явно приближённый режим с free-run проверкой);
+- sensitivities: residual_jvp / residual_jacobian (forward sensitivities;
+  guard стоимости n·T·B с рекомендацией FD), residual_jacobian_fd
+  (центральные разности), value_and_gradient_checkpointed (сегментный
+  прогон + checkpointing), truncated_bptt (явно приближённый режим с
+  free-run проверкой);
 - shooting: MultipleShootingProblem — сегменты с независимыми начальными
   состояниями и continuity-штрафом (penalty method, finalize-чек);
 - strategies: sample_phi0s (Sobol/LHS/random), multistart (screening ->
@@ -141,6 +143,7 @@ _LAZY_MAP: dict[str, str] = {
     # sensitivities
     "residual_jvp": "neuraltide.optimization.sensitivities",
     "residual_jacobian": "neuraltide.optimization.sensitivities",
+    "residual_jacobian_fd": "neuraltide.optimization.sensitivities",
     "value_and_gradient_checkpointed": "neuraltide.optimization.sensitivities",
     "truncated_bptt": "neuraltide.optimization.sensitivities",
     "CheckpointedGradient": "neuraltide.optimization.sensitivities",
@@ -340,6 +343,7 @@ __all__ = [
     "residual_diagnostics",
     "residual_jacobian",
     # sensitivities
+    "residual_jacobian_fd",
     "residual_jvp",
     # strategies
     "sample_phi0s",

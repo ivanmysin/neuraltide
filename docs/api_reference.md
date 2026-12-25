@@ -1361,6 +1361,14 @@ def residual_jvp(problem, phi, v) -> Tuple[np.ndarray, np.ndarray]
     # (r, J·v) — numpy float64, [n_residuals]
 def residual_jacobian(problem, phi, *, force=False, max_params=200
                       ) -> JacobianResult
+    # method='forward'; guard стоимости: UserWarning при n·T·B >= 10**4
+    # (порог _JACOBIAN_COST_WARN_THRESHOLD) с рекомендацией FD-варианта
+def residual_jacobian_fd(problem, phi, *, rel_step=None, param_chunks=None
+                         ) -> JacobianResult
+    # method='fd'; центральные разности через problem.residual (2n+1
+    # прогонов); шаг h: float64 1e-5 / float32 1e-3 или
+    # rel_step * max(|phi_i|, 1); param_chunks — группы индексов (int —
+    # размер группы) для контроля памяти, результат не зависит от разбивки
 def value_and_gradient_checkpointed(problem, phi, segment_length
                                     ) -> CheckpointedGradient
 def truncated_bptt(problem, phi0, optimizer, *, horizon, epochs,
