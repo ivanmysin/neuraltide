@@ -330,6 +330,82 @@ class TestCompiledJit:
         assert abs(ev_j.loss - ev_n.loss) < 1e-9
         assert float(tf.reduce_max(tf.abs(g_j - g_n))) < 1e-8
 
+    def test_jit_after_nonjit_shared_network(self, l0_factory):
+        """Регрессия XLA-interference (TF 2.21): non-jit grad_core на сети,
+        затем jit grad_core на ТОЙ ЖЕ сети. До фикса второй вызов падал с
+        InvalidArgumentError «BroadcastGradientArgs must be a compile-time
+        constant» в while_grad (while_grad-узел от non-jit трассировки
+        общего _scan_compiled попадал в XLA-компиляцию градиента; см.
+        tests/crashers/repro_xla_interference.py). Фикс — изоляция: jit-
+        ядро прогоняет сеть через отдельный tf.function-инстанс скана
+        (_xla_scan=True), non-jit — через основной."""
+        neuraltide.config.set_dtype(tf.float64)
+        net, space, t_seq, inputs, loss = l0_factory()
+        prob_nj = CalibrationProblem(
+            net,
+            space,
+            t_seq,
+            inputs=inputs,
+            objective=loss,
+            compiled=True,
+            jit_compile=False,
+        )
+        prob_j = CalibrationProblem(
+            net,
+            space,
+            t_seq,
+            inputs=inputs,
+            objective=loss,
+            compiled=True,
+            jit_compile=True,
+        )
+        rng = np.random.default_rng(17)
+        phi = _phi_from_model(space, jitter=0.02, rng=rng)
+        ev_n, g_n = prob_nj.value_and_gradient(phi)
+        # Второй non-jit вызов с другим φ — как в crasher-сценарии.
+        prob_nj.value_and_gradient(phi * 1.1)
+        assert net._xla_scan_compiled is None  # изоляция ещё не нужна
+
+        ev_j, g_j = prob_j.value_and_gradient(phi)
+        assert net._xla_scan_compiled is not None  # jit-ядро на изол. инстансе
+        assert abs(ev_j.loss - ev_n.loss) < 1e-9
+        assert float(tf.reduce_max(tf.abs(g_j - g_n))) < 1e-8
+        # Исходный инстанс не перетрассирован изоляцией: non-jit ядро
+        # продолжает работать и согласовано с собой.
+        ev_n2, g_n2 = prob_nj.value_and_gradient(phi)
+        assert abs(ev_n2.loss - ev_n.loss) < 1e-12
+        assert float(tf.reduce_max(tf.abs(g_n2 - g_n))) < 1e-12
+
+    def test_nonjit_after_jit_shared_network(self, l0_factory):
+        """Обратный порядок: jit grad_core первым, затем non-jit на той же
+        сети — режимы не делят градиентные кэши в обе стороны."""
+        neuraltide.config.set_dtype(tf.float64)
+        net, space, t_seq, inputs, loss = l0_factory()
+        prob_j = CalibrationProblem(
+            net,
+            space,
+            t_seq,
+            inputs=inputs,
+            objective=loss,
+            compiled=True,
+            jit_compile=True,
+        )
+        prob_nj = CalibrationProblem(
+            net,
+            space,
+            t_seq,
+            inputs=inputs,
+            objective=loss,
+            compiled=True,
+            jit_compile=False,
+        )
+        rng = np.random.default_rng(18)
+        phi = _phi_from_model(space, jitter=0.02, rng=rng)
+        ev_j, g_j = prob_j.value_and_gradient(phi)
+        ev_n, g_n = prob_nj.value_and_gradient(phi)
+        assert abs(ev_j.loss - ev_n.loss) < 1e-9
+        assert float(tf.reduce_max(tf.abs(g_j - g_n))) < 1e-8
+
     def test_jit_incompatible_integrator_raises_or_warns(self):
         """AdaptiveRK + jit_compile=True: градиент не компилируется под XLA
         (известное ограничение, см. KNOWN_XLA_GRADIENT_LIMITATIONS в

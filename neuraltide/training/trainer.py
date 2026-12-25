@@ -50,7 +50,13 @@ class Trainer:
             adjoint внутри скомпилированного tf.function не проверен).
             Градиент под XLA не компилируется для интеграторов
             AdaptiveRK/ExponentialEuler — ошибка при первом train_step
-            (см. ограничения NetworkRNN.jit_compile).
+            (см. ограничения NetworkRNN.jit_compile). Прогон сети внутри
+            jit train step идёт через её изолированный tf.function-инстанс
+            скана (network(..., _xla_scan=True)), чтобы градиентные кэши
+            не делились с прежними non-jit прогонами той же сети
+            (TF 2.21: InvalidArgumentError «BroadcastGradientArgs must be
+            a compile-time constant» в while_grad, см.
+            tests/crashers/repro_xla_interference.py).
         chunk_length: None (default) — целый прогон одним сканом; иначе
             чанкованный прогон сегментами длины chunk_length с памятью
             градиента O(chunk_length) (см. NetworkRNN.call). Несовместим
@@ -170,6 +176,7 @@ class Trainer:
                 initial_state=initial_state,
                 chunk_length=self.chunk_length,
                 chunk_grad=self.chunk_grad,
+                _xla_scan=self.jit_compile,
             )
             loss = self.loss_fn(output, self.network)
 

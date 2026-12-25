@@ -435,6 +435,33 @@ class TestJitCompile:
             np.all(np.isfinite(g.numpy())) for g in result["grads"] if g is not None
         )
 
+    def test_jit_trainer_after_nonjit_trainer_shared_network(self, l0_factory):
+        """Регрессия XLA-interference на уровне Trainer: non-jit train step
+        на сети, затем jit train step на ТОЙ ЖЕ сети. До фикса — тот же
+        InvalidArgumentError «BroadcastGradientArgs must be a compile-time
+        constant» в while_grad (см. tests/crashers/repro_xla_interference.py);
+        jit train step идёт через изолированный tf.function-инстанс скана
+        сети. lr=0: параметры не мутируют, потери и градиенты сравнимы."""
+        network, _, t_seq, inputs, _ = l0_factory()
+        target = {
+            k: v + 0.5 for k, v in network(t_seq, inputs=inputs).firing_rates.items()
+        }
+        loss_fn = CompositeLoss([(1.0, MSELoss(target))])
+        optimizer = tf.keras.optimizers.SGD(0.0)
+        trainer_nj = Trainer(network, loss_fn, optimizer, jit_compile=False)
+        step_nj = trainer_nj.train_step(t_seq, inputs)
+        trainer_j = Trainer(network, loss_fn, optimizer, jit_compile=True)
+        step_j = trainer_j.train_step(t_seq, inputs)
+        assert np.isfinite(float(step_j["loss"]))
+        assert abs(float(step_j["loss"]) - float(step_nj["loss"])) < 1e-5
+        assert len(step_j["grads"]) == len(step_nj["grads"])
+        for g_j, g_n in zip(step_j["grads"], step_nj["grads"]):
+            if g_j is None:
+                continue
+            np.testing.assert_allclose(
+                g_j.numpy(), g_n.numpy(), rtol=RTOL32, atol=ATOL32
+            )
+
     @pytest.mark.parametrize(
         "integrator_name",
         ["euler", "heun", "rk4", "imex", "adaptiverk", "rosenbrock", "exponential"],
