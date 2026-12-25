@@ -10,6 +10,9 @@
 - проекторы конфликтующих градиентов: pcgrad_project (PCGrad, Yu et al.
   2020) и cagrad_project (CAGrad, Liu et al. 2021: max_d min_i <g_i, d>);
 - balanced_gradient — один прямой прогон с per-component GradientTape;
+  при рискованном сочетании «компоненты × T × B» (persistent tape +
+  backward-проход на каждую компоненту) выдаёт UserWarning с рекомендацией
+  разбить компоненты на группы;
 - adaptive_window_sampler — выбор временного окна с большим остатком и
   построение focused view задачи с усиленной маской окна;
 - balanced_train — драйвер обучения с логированием весов и обязательным
@@ -48,8 +51,10 @@
 синхронизации, прецедент — neuraltide.optimization.sensitivities):
   * neuraltide.optimization.problem: _chain_gradient (per-component
     chain-градиент dloss/dφ по переменным модели и x0-тензорам),
-    _materialize_initial_state, а также методы CalibrationProblem
-    ._require_objective(), ._apply_phi(), .pack() и ._counters;
+    _materialize_initial_state, _t_sequence_shape ((batch, T) по конвенции
+    форм [batch, T, 1]/[batch, T]/[T, 1]/[T] — guard памяти), а также
+    методы CalibrationProblem ._require_objective(), ._apply_phi(), .pack()
+    и ._counters;
   * neuraltide.optimization.objectives: ResidualLoss.components/.observations
     и приватные _error/_psi (только внутри adaptive_window_sampler).
 """
@@ -57,6 +62,7 @@
 import json
 import os
 import time
+import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -68,7 +74,11 @@ from scipy import optimize as sp_optimize
 import neuraltide.config
 from neuraltide.core.types import cast_if_needed
 from neuraltide.optimization.objectives import ObservationSpec, ResidualLoss
-from neuraltide.optimization.problem import _chain_gradient, _materialize_initial_state
+from neuraltide.optimization.problem import (
+    _chain_gradient,
+    _materialize_initial_state,
+    _t_sequence_shape,
+)
 from neuraltide.optimization.results import OptimizationResult
 from neuraltide.training.losses import _MASK_DENOM_EPS
 
@@ -765,6 +775,65 @@ class _GradientBreakdown:
     weighted_total: float
 
 
+# Guard памяти balanced_gradient: предупреждение при рискованном сочетании
+# «число компонент × длина скана × батч» (см. _maybe_warn_component_scan_memory).
+# Точка падения из полевого отчёта (чужой форк, PhasePrecession report.md §10,
+# tests/crashers/repro_balanced.py): 5 компонент, T=1000, B=4 (продукт 20000);
+# порог консервативно в 4 раза ниже, чтобы предупреждение успевало раньше
+# опасных конфигураций.
+_BALANCED_MEM_MIN_COMPONENTS = 4
+_BALANCED_MEM_MIN_PRODUCT = 5000
+
+
+def _maybe_warn_component_scan_memory(
+    problem: Any, n_components: int, *, stacklevel: int = 3
+) -> None:
+    """
+    UserWarning при рискованном сочетании «число компонент × длина скана».
+
+    Механика риска: в balanced_gradient один persistent GradientTape на
+    весь прогон — он удерживает все промежуточные тензоры скана до
+    освобождения ленты, а каждый вызов tape.gradient(loss_i) строит
+    отдельный backward-проход по записанному графу; пиковая память растёт
+    ~как n_components × T × B. Изоляция фактора (короткие прогоны,
+    task-3 отчёт плана P2): прирост по времени/памяти на градиентном
+    вызове определяется числом компонент, а не наличием
+    tf.stop_gradient (для оборванной компоненты backward по скану не
+    строится и она почти бесплатна). Ограничение снизу по числу компонент
+    отсекает штатные конфигурации (2–3 компоненты, сотни шагов, batch=1).
+
+    Размеры протокола читаются по конвенции форм пакета
+    (_t_sequence_shape в problem.py): [batch, T, 1] / [batch, T] /
+    [T, 1] / [T] — ранг 2 ([batch, T]) не пропускается: это полевой
+    формат конфигурации падения (B=4, T=1000).
+    """
+    shape_bt = _t_sequence_shape(problem.t_sequence)
+    if shape_bt is None:
+        return
+    batch, n_steps = shape_bt
+    if n_components < _BALANCED_MEM_MIN_COMPONENTS:
+        return
+    if n_components * n_steps * batch < _BALANCED_MEM_MIN_PRODUCT:
+        return
+    warnings.warn(
+        f"balanced_gradient: {n_components} компонент потерь на скане "
+        f"T={n_steps}, B={batch} — риск большого расхода памяти: один "
+        "persistent GradientTape удерживает все промежуточные тензоры "
+        "скана до конца вызова, а каждый tape.gradient(loss_i) строит "
+        "отдельный backward-проход по записанному графу, поэтому пик "
+        "растёт ~с числом компонент × длина скана × батч. Полевой отчёт "
+        "о падении чужого форка — при 5 компонентах, T=1000, B=4 (см. "
+        "tests/crashers/repro_balanced.py и docs/troubleshooting.md). "
+        "Рекомендация: разбить компоненты на группы и вызвать "
+        "balanced_gradient несколько раз по подмножествам; диагностические "
+        "величины (не входящие в градиент) оборачивать в tf.stop_gradient "
+        "— backward по скану для них не строится, — либо считать "
+        "отдельным прогоном problem.simulate(phi) после калибровки.",
+        UserWarning,
+        stacklevel=stacklevel,
+    )
+
+
 def _balanced_gradient_full(
     problem: Any,
     phi: Any,
@@ -890,8 +959,13 @@ def balanced_gradient(
         (losses, weighted_grad): dict {имя: float} и numpy float64 [size].
 
     Счётчики: +1 n_forward, +1 n_gradient, wall_time дополняется.
+    При рискованном сочетании «число компонент × длина скана × батч»
+    (порог — _BALANCED_MEM_MIN_COMPONENTS/_BALANCED_MEM_MIN_PRODUCT) выдаётся
+    UserWarning с рекомендацией разбить компоненты на группы (см.
+    _maybe_warn_component_scan_memory).
     """
     full = _balanced_gradient_full(problem, phi, weights, projector, projector_kwargs)
+    _maybe_warn_component_scan_memory(problem, len(full.names))
     return full.losses, full.weighted_grad
 
 
@@ -1185,6 +1259,10 @@ def _loop(
     grad_norm = 0.0
     for step in range(int(max_steps)):
         full = _balanced_gradient_full(problem, phi_var, w, projector, projector_kwargs)
+        if step == 0:
+            # Guard памяти — один раз на прогон, не на каждый шаг
+            # (stacklevel=4: warn -> helper -> _loop -> balanced_train -> user).
+            _maybe_warn_component_scan_memory(problem, len(names), stacklevel=4)
         if full.weighted_total < best_loss:
             best_loss = full.weighted_total
             best_phi = phi_var.numpy().copy().reshape(-1)

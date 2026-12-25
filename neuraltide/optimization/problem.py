@@ -2005,8 +2005,13 @@ class MultiExperimentProblem:
 _FROZEN_EAGER_MEM_GUARD_SIZE = 64
 
 
-def _t_sequence_batch(t_seq) -> int | None:
-    """Батч временной последовательности ([batch, T, 1]); None — не определить."""
+def _t_sequence_shape(t_seq) -> tuple[int, int] | None:
+    """(batch, n_steps) временной последовательности; None — не определить.
+
+    Конвенция форм пакета: [batch, T, 1] / [batch, T] / [T, 1] / [T]
+    (NetworkRNN при call авто-расширяет до [batch, T, 1]). Общая основа
+    guard'ов памяти (FrozenProblem, robust.balanced_gradient).
+    """
     if t_seq is None:
         return None
     shape = (
@@ -2015,10 +2020,20 @@ def _t_sequence_batch(t_seq) -> int | None:
     if not shape or any(dim is None for dim in shape):
         return None
     if len(shape) >= 3:
-        return int(shape[0])
+        return int(shape[0]), int(shape[1])
     if len(shape) == 2 and shape[-1] != 1:
-        return int(shape[0])  # [batch, T]
-    return 1  # [T], [T, 1]
+        return int(shape[0]), int(shape[1])  # [batch, T]
+    if len(shape) == 2:
+        return 1, int(shape[0])  # [T, 1]
+    return 1, int(shape[0])  # [T]
+
+
+def _t_sequence_batch(t_seq) -> int | None:
+    """Батч временной последовательности ([batch, T, 1]); None — не определить."""
+    shape_bt = _t_sequence_shape(t_seq)
+    if shape_bt is None:
+        return None
+    return shape_bt[0]
 
 
 def _base_problem_batch(problem) -> int | None:

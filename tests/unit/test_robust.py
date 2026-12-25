@@ -18,8 +18,11 @@
   выравнивает взвешенные нормы, FixedWeights/SelfAdaptiveWeights, JSON
   state_dict/load_state_dict;
 - balanced_gradient: losses == evaluate().components, взвешенная сумма
-  градиентов против value_and_gradient, guard adjoint/Trainer, ошибки
-  некомпонентного objective, валидация projector_kwargs;
+  градиентов против value_and_gradient, guard памяти (UserWarning при
+  >=4 компонентах на длинном скане — positive/negative, включая
+  t_sequence ранга 2 [B, T] — полевой формат конфигурации падения),
+  guard adjoint/Trainer, ошибки некомпонентного objective, валидация
+  projector_kwargs;
 - adaptive_window_sampler: выбор окна с большим остатком, изменение маски
   focused view, неприкосновенность исходных спецификаций;
 - balanced_train на малой L0-задаче: сходимость, непустая weight_history,
@@ -33,6 +36,7 @@ StaticSynapse от ConstantRate) в float64; синтетика (проекто�
 
 import json
 import os
+import warnings
 
 import numpy as np
 import pytest
@@ -40,6 +44,7 @@ import tensorflow as tf
 
 import neuraltide.config
 from neuraltide.core.network import NetworkOutput
+from neuraltide.inputs import ConstantRateGenerator
 from neuraltide.optimization import (
     CalibrationProblem,
     ObservationSpec,
@@ -142,6 +147,50 @@ def _two_component_problem(problem: CalibrationProblem) -> CalibrationProblem:
         ]
     )
     return problem.with_objective(loss)
+
+
+def _many_component_problem(
+    problem: CalibrationProblem,
+    n_steps: int,
+    n_components: int,
+    *,
+    batch: int = 1,
+    time_rank3: bool = True,
+) -> CalibrationProblem:
+    """
+    Та же сеть/пространство, но протокол длины n_steps и objective из
+    n_components ObservationSpec — для guard-тестов памяти
+    balanced_gradient (риск ~ число компонент × длина скана × батч).
+    time_rank3=False хранит t_sequence ранга 2 [batch, T] (допустимый
+    формат пакета; NetworkRNN авто-расширяет до [batch, T, 1]).
+    """
+    network = problem.network
+    dtype = neuraltide.config.get_dtype()
+    dt = float(network._graph.dt)
+    t_np = (np.arange(n_steps) * dt)[None, :] * np.ones((batch, n_steps))
+    if time_rank3:
+        t_seq = tf.constant(t_np[..., None], dtype=dtype)
+    else:
+        t_seq = tf.constant(t_np, dtype=dtype)
+    gen = ConstantRateGenerator(dt=dt, params={"rate": 10.0})
+    inputs = network._graph.pack_inputs({"in": gen(t_seq)})
+    target = network(t_seq, inputs=inputs).firing_rates["exc"]
+    observations = [
+        ObservationSpec(
+            name=f"obs{i}",
+            population="exc",
+            target=target + 0.05 * i,
+            sigma=2.0,
+        )
+        for i in range(n_components)
+    ]
+    return CalibrationProblem(
+        network,
+        problem.parameter_space,
+        t_seq,
+        inputs=inputs,
+        objective=ResidualLoss(observations),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -769,6 +818,46 @@ class TestBalancedGradient:
         phi = np.asarray(problem.pack(), dtype=np.float64)
         with pytest.raises(TypeError, match="components"):
             balanced_gradient(problem, phi, {"a": 1.0})
+
+    def test_memory_guard_warns_on_many_components_long_scan(self, l0_factory):
+        """Guard памяти: n>=4 и n*T*B >= 5000 — ровно один UserWarning."""
+        problem = _many_component_problem(_build_f64(l0_factory), 1000, 5)
+        phi = np.asarray(problem.pack(), dtype=np.float64) + 0.05
+        weights = {f"obs{i}": 1.0 for i in range(5)}
+        with pytest.warns(UserWarning, match="риск большого расхода памяти") as record:
+            losses, grad = balanced_gradient(problem, phi, weights)
+        assert len(record) == 1  # один раз на вызов
+        assert set(losses) == set(weights)
+        assert grad.shape == (problem.size,)
+
+    def test_memory_guard_quiet_below_threshold(self, l0_factory):
+        """Ниже порога по T (при n>=4) и по n (при T=1000) — тихо."""
+        base = _build_f64(l0_factory)
+        small_t = _many_component_problem(base, 60, 5)
+        phi_s = np.asarray(small_t.pack(), dtype=np.float64) + 0.05
+        few_components = _many_component_problem(base, 1000, 2)
+        phi_f = np.asarray(few_components.pack(), dtype=np.float64) + 0.05
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            balanced_gradient(small_t, phi_s, {f"obs{i}": 1.0 for i in range(5)})
+            balanced_gradient(few_components, phi_f, {"obs0": 1.0, "obs1": 1.0})
+        assert not [
+            w for w in caught if "риск большого расхода памяти" in str(w.message)
+        ]
+
+    def test_memory_guard_warns_on_rank2_time_sequence(self, l0_factory):
+        """Guard ловит полевой формат t_sequence [B, T] (ранг 2): B=5, T=1000."""
+        problem = _many_component_problem(
+            _build_f64(l0_factory), 1000, 5, batch=5, time_rank3=False
+        )
+        assert problem.t_sequence.shape.rank == 2
+        phi = np.asarray(problem.pack(), dtype=np.float64) + 0.05
+        weights = {f"obs{i}": 1.0 for i in range(5)}
+        with pytest.warns(UserWarning, match="риск большого расхода памяти") as record:
+            losses, grad = balanced_gradient(problem, phi, weights)
+        assert len(record) == 1  # один раз на вызов
+        assert set(losses) == set(weights)
+        assert grad.shape == (problem.size,)
 
 
 # ---------------------------------------------------------------------------
