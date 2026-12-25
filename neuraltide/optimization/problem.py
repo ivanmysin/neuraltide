@@ -1996,6 +1996,46 @@ class MultiExperimentProblem:
 # FrozenProblem
 # ---------------------------------------------------------------------------
 
+# Порог полного пространства φ для eager-предупреждения FrozenProblem:
+# замер сценария tests/crashers/repro_frozen.py (142 trainable-записи,
+# B=12, T=1000, compiled=False) дал пик RSS 2.4 ГБ — свежая eager-лента
+# каждой итерации L-BFGS-B удерживает backward-граф поверх скана по всем
+# источникам полного φ (_chain_gradient, _state.py). Порог ~половина
+# масштаба замера — зона, где тот же паттерн (batch > 1) уже заметен.
+_FROZEN_EAGER_MEM_GUARD_SIZE = 64
+
+
+def _t_sequence_batch(t_seq) -> int | None:
+    """Батч временной последовательности ([batch, T, 1]); None — не определить."""
+    if t_seq is None:
+        return None
+    shape = (
+        t_seq.shape.as_list() if isinstance(t_seq, tf.Tensor) else list(np.shape(t_seq))
+    )
+    if not shape or any(dim is None for dim in shape):
+        return None
+    if len(shape) >= 3:
+        return int(shape[0])
+    if len(shape) == 2 and shape[-1] != 1:
+        return int(shape[0])  # [batch, T]
+    return 1  # [T], [T, 1]
+
+
+def _base_problem_batch(problem) -> int | None:
+    """Оценка батча протокола базовой задачи (None — недоступна)."""
+    t_seq = getattr(problem, "t_sequence", None)
+    if t_seq is not None:
+        return _t_sequence_batch(t_seq)
+    batches = [
+        b
+        for b in (
+            _t_sequence_batch(getattr(exp, "t_sequence", None))
+            for exp in getattr(problem, "experiments", ()) or ()
+        )
+        if b is not None
+    ]
+    return max(batches) if batches else None
+
 
 class FrozenProblem:
     """
@@ -2027,6 +2067,15 @@ class FrozenProblem:
     непустом fixed оценивает точку compose(pack()) — текущие свободные
     координаты и значения fixed — и поэтому переводит модель в неё: иначе
     потеря считалась бы при значениях модели, а не при fixed.
+
+    Профиль памяти: при базе с compiled=False value_and_gradient идёт
+    eager-лентой базы — свежий backward-граф на каждый вызов по всем
+    источникам полного φ, затем gather по _free_index. На большом полном
+    пространстве с батчевым протоколом это измеренно тяжело (сценарий
+    tests/crashers/repro_frozen.py: 142 записи, B=12, T=1000 — пик
+    RSS 2.4 ГБ); __init__ выдаёт UserWarning с рекомендацией
+    compiled=True у базы. При compiled=True базы градиент считается
+    через её кэшированное compiled-ядро — eager-ленты нет.
     """
 
     def __init__(
@@ -2111,6 +2160,35 @@ class FrozenProblem:
             pos += n
         self._free_index = (
             np.concatenate(free_index) if free_index else np.zeros(0, dtype=int)
+        )
+        self._maybe_warn_eager_memory(space)
+
+    def _maybe_warn_eager_memory(self, space: ParameterSpace) -> None:
+        """
+        UserWarning при рискованном eager-пути value_and_gradient.
+
+        Условия: база без compiled-ядра, полное пространство больше
+        _FROZEN_EAGER_MEM_GUARD_SIZE и протокол батчевый (батч > 1, где
+        определяется). Только предупреждение — вызовы не ломаются.
+        """
+        if getattr(self._problem, "compiled", False):
+            return
+        if space.size <= _FROZEN_EAGER_MEM_GUARD_SIZE:
+            return
+        batch = _base_problem_batch(self._problem)
+        if batch is not None and batch <= 1:
+            return
+        warnings.warn(
+            f"FrozenProblem: eager value_and_gradient на большом полном "
+            f"пространстве (size={space.size}, batch={batch}, "
+            f"compiled=False): каждая итерация оптимизатора строит "
+            f"свежий backward-граф поверх скана по всем trainable-записям "
+            f"базы (замер tests/crashers/repro_frozen.py: 142 записи, "
+            f"B=12, T=1000 — пик RSS 2.4 ГБ). Рекомендуется собрать "
+            f"базовую задачу с compiled=True — градиент тогда считается "
+            f"через кэшированное compiled-ядро.",
+            UserWarning,
+            stacklevel=3,
         )
 
     # ------------------------------------------------------------------
