@@ -726,7 +726,9 @@ finally:
 `ExponentialEulerIntegrator` (InvalidArgumentError «fixed tensor list
 size»). `run_eagerly=True` и `jit_compile=True` несовместимы (ValueError);
 `grad_method='adjoint'` с `jit_compile=True` пока не поддержан
-(NotImplementedError).
+(NotImplementedError). Смешение non-jit и XLA градиентных трассировок на
+одной сети изолировано автоматически (см. «Краши и деградации градиентной
+машинерии» в [troubleshooting.md](troubleshooting.md)).
 
 **2. Optimization-путь: `CalibrationProblem(..., compiled=True)` /
 `MultiExperimentProblem(..., compiled=True)`.**
