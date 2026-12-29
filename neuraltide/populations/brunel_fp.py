@@ -1,4 +1,3 @@
-import numpy as np
 import tensorflow as tf
 
 import neuraltide
@@ -10,7 +9,8 @@ from neuraltide.populations.fokker_planck import FokkerPlanckPopulation
 class BrunelFokkerPlanck(FokkerPlanckPopulation):
     """
     Популяция ЛИФ-нейронов в приближении Фоккера–Планка (Brunel, 2000,
-    модель A: одинаковые нейроны).
+    модель A: одинаковые нейроны) — OU-частный случай общего FP-ядра
+    базового класса с α = μ/τ_m, β = 1/τ_m, D = σ²/(2τ_m).
 
     Уравнение (6) из статьи:
 
@@ -21,7 +21,7 @@ class BrunelFokkerPlanck(FokkerPlanckPopulation):
         - порог v_theta: поглощающая граница, P(θ, t) = 0;
           частота разрядов ν(t) — поток через порог:
               ν = −(σ²/(2·τ_m)) · ∂P/∂V |_{V=θ}   (уравнения (9), (12) из FP.md)
-        - v_reset: реинжекция потока ν(t − τ_rp) в точку сброса
+        - v_reset: реинжекция потока ν(t − τ_rp) в точке сброса
           (уравнение (10));
         - рефрактерная масса p_r(t) = ∫_{t−τ_rp}^{t} ν(u) du
           (уравнение (12));
@@ -32,13 +32,12 @@ class BrunelFokkerPlanck(FokkerPlanckPopulation):
                                    к дрейфу;
         σ²(t) = sigma_ext²       — параметр.
 
-    Дискретизация: консервативная конечно-объёмная схема на равномерной
-    сетке [v_min, v_theta]; диффузия — центральные разности, дрейф —
-    против потока (upwind). На последней грани (у порога) адвективный
-    член отключён, что соответствует P(θ) = 0. Задержка рефрактерности
-    ν(t − τ_rp) хранится в кольцевом буфере из n_delay = τ_rp/dt шагов;
-    поэтому производная буфера корректна для метода Эйлера
-    (рекомендуется EulerIntegrator или HeunIntegrator).
+    Дискретизация — конечно-объёмная схема базового класса: диффузия —
+    центральные разности, дрейф — против потока (upwind); на последней
+    грани (у порога) адвективный член отключён, что соответствует
+    P(θ) = 0. Задержка рефрактерности ν(t − τ_rp) хранится в кольцевом
+    буфере из n_delay = τ_rp/dt шагов; поэтому производная буфера корректна
+    для метода Эйлера (рекомендуется EulerIntegrator или HeunIntegrator).
 
     Состояние: [P, p_r, nu_buf]:
         P:      [1, grid_size] — плотность вероятности на сетке V;
@@ -117,9 +116,9 @@ class BrunelFokkerPlanck(FokkerPlanckPopulation):
         rp = rp["value"] if isinstance(rp, dict) else rp
         self._n_delay = max(1, round(float(rp) / dt))
 
-        # Внутреннее субшагивение для устойчивости явной конечно-объёмной
+        # Внутреннее субшагивание для устойчивости явной конечно-объёмной
         # схемы: ограничения Куранта по диффузии и по дрейфу (худший случай
-        # |v − μ| ≤ span при μ внутри сетки).
+        # |βV − α| ≤ β·span при μ внутри сетки; D = σ²/(2τ), β = 1/τ).
         tau_v = float(
             self._params["tau_m"]["value"]
             if isinstance(self._params["tau_m"], dict)
@@ -130,12 +129,10 @@ class BrunelFokkerPlanck(FokkerPlanckPopulation):
             if isinstance(self._params["sigma_ext"], dict)
             else self._params["sigma_ext"]
         )
+        D0 = sig_v * sig_v / (2.0 * tau_v)
+        beta0 = 1.0 / tau_v
         span = v_theta - v_min
-        dt_diff = tau_v * self.dV * self.dV / (sig_v * sig_v) if sig_v > 0 else dt
-        dt_adv = tau_v * self.dV / span
-        dt_sub = 0.9 * min(dt, dt_diff, dt_adv)
-        self._n_sub = max(1, int(np.ceil(dt / dt_sub)))
-        self._dt_sub = dt / self._n_sub
+        self._n_sub, self._dt_sub = self._cfl_substepping(dt, self.dV, D0, beta0, span)
 
         self.state_size = [
             tf.TensorShape([1, self.grid_size]),
@@ -144,7 +141,6 @@ class BrunelFokkerPlanck(FokkerPlanckPopulation):
         ]
 
         dtype = neuraltide.config.get_dtype()
-        self._v_grid = self._v_grid_or_linspace(dtype)
         self._inject_mask = tf.one_hot(self._reset_index, self.grid_size, dtype=dtype)[
             tf.newaxis, :
         ]
@@ -158,6 +154,20 @@ class BrunelFokkerPlanck(FokkerPlanckPopulation):
                     f"BrunelFokkerPlanck: required parameter '{name}' "
                     f"not found in params."
                 )
+
+    def _fp_coefficients(
+        self,
+        total_synaptic_input: dict[str, TensorType],
+        dtype: tf.DType,
+    ) -> tuple[TensorType, TensorType, TensorType]:
+        """α = μ/τ_m [B], β = 1/τ_m, D = σ²/(2τ_m)."""
+        tau = tf.cast(self.tau_m[0], dtype)
+        beta = 1.0 / tau
+        D = self._sigma2_over_2tau(dtype)
+        I_syn = total_synaptic_input["I_syn"]
+        # Синаптический вход per-batch: [B, 1] -> [B]
+        mu = tf.cast(self.mu_0[0], dtype) + tf.cast(I_syn[:, 0], dtype)
+        return mu / tau, beta, D
 
     def _sigma2_over_2tau(self, dtype) -> TensorType:
         sigma = tf.cast(self.sigma_ext[0], dtype)
@@ -178,104 +188,10 @@ class BrunelFokkerPlanck(FokkerPlanckPopulation):
         nu_buf = tf.zeros([batch_size, self._n_delay], dtype=dtype)
         return [P, p_r, nu_buf]
 
-    def _threshold_flux_ms(self, P: TensorType, dtype: tf.DType) -> TensorType:
-        """Поток через порог ν в 1/мс: (σ²/2τ)·P(θ−dV)/dV, P(θ)=0."""
-        P_b = tf.concat([P[..., :-1], tf.zeros_like(P[..., -1:])], axis=-1)
-        return self._sigma2_over_2tau(dtype) * P_b[..., -2:-1] / self.dV
-
-    def derivatives(
-        self,
-        state: StateList,
-        total_synaptic_input: dict[str, TensorType],
-    ) -> StateList:
-        P, _p_r, nu_buf = state
-        I_syn = total_synaptic_input["I_syn"]
-
-        dtype = neuraltide.config.get_dtype()
-        dV = tf.constant(self.dV, dtype=dtype)
-        dt = tf.constant(self.dt, dtype=dtype)
-        h = tf.constant(self._dt_sub, dtype=dtype)
-        tau = tf.cast(self.tau_m[0], dtype)
-        # Синаптический вход per-batch: [B, 1] -> [B]
-        mu = tf.cast(self.mu_0[0], dtype) + tf.cast(I_syn[:, 0], dtype)
-
-        nu_delayed = nu_buf[:, 0:1]  # ν(t − τ_rp), 1/мс
-
-        # Внутренние субшаги явной схемы (устойчивость по Куранту).
-        # Клип P ≥ 0 после каждого субшага: без этого центральная
-        # диффузия даёт маленькие отрицательные просадки у порога,
-        # а unclipped поток при max(flux, 0) создаёт массу.
-        # Удаление за шаг считается точно — суммой потоков через
-        # порог по субшагам — для точной бухгалтерии массы в p_r.
-        P_work = P
-        nu_acc = tf.zeros_like(nu_delayed)
-        for _ in range(self._n_sub):
-            P_work, nu_sub = self._euler_substep(P_work, mu, tau, nu_delayed, dV, h)
-            P_work = tf.maximum(P_work, 0.0)
-            nu_acc += nu_sub * h
-        nu_now = nu_acc / dt
-
-        dP = (P_work - P) / dt
-
-        dp_r = nu_now - nu_delayed
-
-        # Сдвиг буфера задержки на один шаг (точно для Эйлера)
-        buf_target = tf.concat([nu_buf[:, 1:], nu_now], axis=1)
-        dbuf = (buf_target - nu_buf) / dt
-
-        return [dP, dp_r, dbuf]
-
-    def _euler_substep(
-        self,
-        P: TensorType,
-        mu: TensorType,
-        tau: TensorType,
-        nu_delayed: TensorType,
-        dV: TensorType,
-        h: TensorType,
-    ):
-        """Один явный субшаг консервативной конечно-объёмной схемы.
-
-        Returns:
-            (P_new, nu_sub): новая плотность и поток через порог
-                за этот субшаг (1/мс).
-        """
-        dtype = neuraltide.config.get_dtype()
-
-        # Поглощающая граница на пороге
-        P_b = tf.concat([P[:, :-1], tf.zeros_like(P[:, -1:])], axis=1)
-
-        # Потоки на гранях: диффузия (центральные) + дрейф (upwind).
-        # Физическая скорость адвекции −(V−μ)/τ (поток к μ), поэтому
-        # знак дрейфового потока отрицательный. μ per-batch: [B] -> [B, 1].
-        dP_face = (P_b[:, 1:] - P_b[:, :-1]) / dV  # [B, M-1]
-        v_face = 0.5 * (self._v_grid[:, 1:] + self._v_grid[:, :-1])  # [1, M-1]
-        diff_flux = -self._sigma2_over_2tau(dtype) * dP_face
-        drift = (v_face - mu[:, tf.newaxis]) / tau  # [B, M-1]
-        upwind_P = tf.where(drift >= 0.0, P_b[:, 1:], P_b[:, :-1])
-        adv_flux = -drift * upwind_P
-        # На грани у порога адвекция отключена (P(θ) = 0)
-        adv_flux = tf.concat(
-            [adv_flux[:, :-1], tf.zeros_like(adv_flux[:, -1:])], axis=1
-        )
-        J = diff_flux + adv_flux  # [B, M-1]
-        nu_sub = J[:, -1:]  # 1/мс
-
-        dP = tf.concat(
-            [
-                -J[:, 0:1] / dV,
-                -(J[:, 1:] - J[:, :-1]) / dV,
-                -P[:, -1:] / h,  # поглощающий узел
-            ],
-            axis=1,
-        )
-        dP = dP + nu_delayed / dV * self._inject_mask
-
-        return P + h * dP, nu_sub
-
     def get_firing_rate(self, state: StateList) -> TensorType:
         dtype = neuraltide.config.get_dtype()
-        nu_ms = self._threshold_flux_ms(state[0], dtype)
+        D = self._sigma2_over_2tau(dtype)
+        nu_ms = self._threshold_flux(state[0], D, self.dV)
         return 1000.0 * nu_ms  # 1/мс → Гц, shape [..., 1]
 
     def observables(self, state: StateList) -> dict[str, TensorType]:
