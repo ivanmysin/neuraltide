@@ -6,8 +6,11 @@ from scipy.special import erfcx
 
 import neuraltide.config
 from neuraltide.core.network import NetworkGraph, NetworkRNN
+from neuraltide.inputs import ConstantRateGenerator
 from neuraltide.integrators import EulerIntegrator
+from neuraltide.populations.brunel_fp import BrunelFokkerPlanck
 from neuraltide.populations.physio_lif import PhysioLIFPopulation
+from neuraltide.synapses import StaticSynapse
 
 # Канонические параметры физиологического LIF (образец PhasePrecession/lif_model.py):
 # C_m=1.0, g_L=0.1, E_L=-60, V_th=-45, V_reset=-60, tau_rp=2.0, sigma_I=0.6.
@@ -56,6 +59,23 @@ def make_step_fn(pop):
         return state
 
     return step_n
+
+
+def make_rate_scan_fn(pop):
+    """Скомпилированный цикл интегрирования со сбором ν(t) (float64)."""
+    integrator = EulerIntegrator()
+    zero = tf.zeros([1, 1], dtype=tf.float64)
+    syn = {"I_syn": zero, "g_syn": zero}
+
+    @tf.function
+    def run(state, n_steps):
+        rates = tf.TensorArray(tf.float64, size=n_steps)
+        for i in tf.range(n_steps):
+            state, _ = integrator.step(pop, state, syn)
+            rates = rates.write(i, pop.get_firing_rate(state)[0, 0])
+        return rates.stack()
+
+    return run
 
 
 class TestPhysioLIFPopulation:
@@ -283,3 +303,278 @@ class TestPhysioLIFPopulation:
         rates = output.firing_rates["fp"]
         assert rates.shape == (1, 200, 1)
         assert np.all(np.isfinite(rates.numpy()))
+
+    def test_network_static_synapse_gradient(self, physio_params):
+        """Сетевой smoke со StaticSynapse: ConstantRate-вход через
+        declare_input (e_r в мВ, gsyn в mS/cm² → ток uA/cm²), 300 шагов
+        конечны, firing_rate ≥ 0, масса ≈ 1, градиент по trainable
+        I_inj существует и конечен (tape поверх NetworkRNN)."""
+        params = {
+            **physio_params,
+            "I_inj": {"value": 1.0, "trainable": True, "min": -2.0, "max": 4.0},
+        }
+        pop = PhysioLIFPopulation(dt=0.5, params=params, grid_size=100)
+        syn = StaticSynapse(
+            n_pre=1,
+            n_post=1,
+            dt=0.5,
+            params={"gsyn_max": [[0.3]], "pconn": [[1.0]], "e_r": 0.0},
+            name="in->fp",
+        )
+        gen = ConstantRateGenerator(dt=0.5, params={"rate": 20.0})
+        graph = NetworkGraph(dt=0.5)
+        graph.declare_input("in", n_units=1)
+        graph.add_population("fp", pop)
+        graph.add_synapse("in->fp", syn, src="in", tgt="fp")
+        network = NetworkRNN(graph, integrator=EulerIntegrator())
+        t_seq = tf.constant((np.arange(300, dtype=np.float32) * 0.5)[None, :, None])
+        inputs = graph.pack_inputs({"in": gen(t_seq)})
+        with tf.GradientTape() as tape:
+            output = network(t_seq, inputs=inputs)
+            loss = tf.reduce_sum(output.firing_rates["fp"])
+        grads = tape.gradient(loss, pop.trainable_variables)
+        rates = output.firing_rates["fp"].numpy()
+        assert rates.shape == (1, 300, 1)
+        assert np.all(np.isfinite(rates))
+        assert np.all(rates >= 0.0)
+        pop_state = output.final_state[0]
+        mass = float(tf.reduce_sum(pop_state[0]) * pop.dV + pop_state[1][0, 0])
+        assert mass == pytest.approx(1.0, abs=1e-4)
+        assert len(grads) == 1
+        assert grads[0] is not None
+        assert np.all(np.isfinite(grads[0].numpy()))
+
+
+class TestPhysioLIFCrossFrame:
+    """Cross-frame equivalence с BrunelFokkerPlanck (Review Focus 2 плана
+    context/fp_physio_plan.md): physio-подбор под брунелевский фрейм даёт
+    те же коэффициенты ядра (α, β, D) и те же траектории.
+
+    Подбор: E_L=0, g_L=C_m/τ, I_inj=μ·g_L, σ_I=σ·√(g_L·C_m)
+    (= σ·C_m/√τ), V_th=θ, V_reset=v_r, tau_rp и сетка те же, что у
+    brunel. Тогда:
+
+        α = (g_L·E_L + I_inj + I_syn)/C_m = μ/τ   (при I_syn=0),
+        β = g_L/C_m = 1/τ,
+        D = σ_I²/(2·C_m²) = σ²/(2·τ).
+
+    Важно про σ: у Брюнеля σ² — вдвое больше стационарной дисперсии ОУ
+    (его eq. (6): τ·∂P/∂t = (σ²/2)·∂²P/∂V² + …), поэтому эквивалентный
+    σ_I = σ·√(g_L·C_m), а не σ·√(2·g_L·C_m); стационарная дисперсия
+    напряжения σ_V = σ_I/√(2·g_L·C_m) = σ/√2.
+    """
+
+    TAU = 20.0
+    THETA = 20.0
+    V_RESET = 10.0
+    TAU_RP = 2.0
+    MU = 18.0
+    SIGMA = 3.0
+    GRID = 250
+    V_MIN = -80.0
+
+    def _make_pair(self):
+        """BrunelFokkerPlanck и эквивалентный PhysioLIFPopulation (float64).
+
+        Геометрия — «брунелоподобная» из теста BrunelFokkerPlanck
+        (near-threshold: μ на 2 мВ ниже порога, v_r на 8 мВ ниже μ),
+        домен [v_min=-80, θ], grid 250.
+        """
+        neuraltide.config.set_dtype(tf.float64)
+        c_m = 1.0
+        g_l = c_m / self.TAU
+        brunel = BrunelFokkerPlanck(
+            dt=0.5,
+            params={
+                "tau_m": self.TAU,
+                "v_theta": self.THETA,
+                "v_reset": self.V_RESET,
+                "tau_rp": self.TAU_RP,
+                "mu_0": self.MU,
+                "sigma_ext": self.SIGMA,
+            },
+            grid_size=self.GRID,
+            v_min=self.V_MIN,
+        )
+        physio = PhysioLIFPopulation(
+            dt=0.5,
+            params={
+                "C_m": c_m,
+                "g_L": g_l,
+                "E_L": 0.0,
+                "V_th": self.THETA,
+                "V_reset": self.V_RESET,
+                "tau_rp": self.TAU_RP,
+                "I_inj": self.MU * g_l,
+                "sigma_I": self.SIGMA * np.sqrt(g_l * c_m),
+            },
+            grid_size=self.GRID,
+            v_min=self.V_MIN,
+        )
+        return brunel, physio
+
+    def test_fp_coefficients_match_brunel_frame(self):
+        """(α, β, D) physio-фрейма совпадают с брунелевскими до 1e-15."""
+        brunel, physio = self._make_pair()
+        i_syn = tf.zeros([1, 1], dtype=tf.float64)
+        syn = {"I_syn": i_syn, "g_syn": tf.zeros([1, 1], dtype=tf.float64)}
+        alpha_b, beta_b, d_b = brunel._fp_coefficients(syn, tf.float64)
+        alpha_p, beta_p, d_p = physio._fp_coefficients(syn, tf.float64)
+        assert float(alpha_p[0]) == pytest.approx(float(alpha_b[0]), rel=1e-15)
+        assert float(beta_p) == pytest.approx(float(beta_b), rel=1e-15)
+        assert float(d_p) == pytest.approx(float(d_b), rel=1e-15)
+        # контроль подстановки против прямых формул брунелевского фрейма
+        assert float(alpha_p[0]) == pytest.approx(self.MU / self.TAU, rel=1e-15)
+        assert float(beta_p) == pytest.approx(1.0 / self.TAU, rel=1e-15)
+        assert float(d_p) == pytest.approx(self.SIGMA**2 / (2.0 * self.TAU), rel=1e-15)
+
+    def test_trajectories_bit_equivalent(self):
+        """200 шагов Эйлера (dt=0.5) от общего начального состояния:
+        ν/mass/v_mean на шагах 50/100/200 совпадают до 1e-12, масса
+        conservation (∫P dV + p_r = 1) держится на протяжении прогона.
+
+        CFL-субшагивание — внутренний стабилизатор явной схемы, а не
+        часть математического фрейма: критерий brunel раздельный
+        (n_sub=7 в этой геометрии), physio — комбинированный (n_sub=9),
+        и при разном дроблении дискретные траектории расходятся на
+        ~5e-3 (проверено численно). Фиксируем общий n_sub — тогда
+        совпадение битовое (worst diff = 0).
+        """
+        brunel, physio = self._make_pair()
+        physio._n_sub = brunel._n_sub
+        physio._dt_sub = brunel._dt_sub
+        integrator = EulerIntegrator()
+        zero = tf.zeros([1, 1], dtype=tf.float64)
+        syn = {"I_syn": zero, "g_syn": zero}
+        state_b = brunel.get_initial_state()
+        state_p = [tf.identity(s) for s in state_b]
+        prev = 0
+        for target in (50, 100, 200):
+            for _ in range(target - prev):
+                state_b, _ = integrator.step(brunel, state_b, syn)
+                state_p, _ = integrator.step(physio, state_p, syn)
+            prev = target
+            obs_b = brunel.observables(state_b)
+            obs_p = physio.observables(state_p)
+            mass_p = float(tf.reduce_sum(state_p[0]) * physio.dV + state_p[1][0, 0])
+            assert mass_p == pytest.approx(1.0, abs=1e-6), f"mass @ {target}"
+            for key in ("firing_rate", "v_mean", "p_refractory"):
+                vb = float(obs_b[key].numpy()[0, 0])
+                vp = float(obs_p[key].numpy()[0, 0])
+                assert abs(vb - vp) < 1e-12, f"{key} @ step {target}"
+
+
+class TestPhysioLIFStationaryEq21:
+    """Стационарная частота против обобщённого уравнения (21) Brunel (2000).
+
+    Формула — context/Brunel - 2000 - Dynamics of sparsely connected
+    networks of excitatory and inhibitory spiking neurons.pdf, eq. (21):
+
+        ν0 = [τ_rp + τ_m·√π · ∫_{y_r}^{y_th} erfcx(-u) du]⁻¹,
+        y = (V − μ)/σ,
+
+    с подстановкой μ → V_ss = E_L + I_inj/g_L, σ → σ_I/√(g_L·C_m)
+    (= √2·σ_V: у Брюнеля σ² вдвое больше стационарной дисперсии ОУ,
+    а σ_V² = D·τ_m — ловушка №3 docs/troubleshooting.md). Реализация —
+    helper lif_stationary_rate выше.
+
+    Протокол (по брифу): float64, прогон до стационара
+    (T ≥ 20·τ_rp + 5·τ_m), усреднение по последним 20% шагов.
+    """
+
+    def test_near_threshold_grid250(self):
+        """Near-threshold: V_ss = V_th − 0.5·σ_V, rel < 0.2% (grid 250).
+
+        «Рабочая» геометрия, как у теста BrunelFokkerPlanck (не
+        дальнепороговая — ловушка №4 troubleshooting): V_reset на 8 мВ
+        ниже V_ss, домен [−80, V_th] (v_min как в brunel-тесте).
+        σ_V = 6 мВ: при σ_V = 4 мВ расхождение 0.29% (пороговый слой
+        чувствителен к дискретизации ближе к порогу), σ_V = 6 мВ —
+        0.107%; на узком домене [V_reset, V_th] здесь 1.8% (ловушка №1
+        касается высоких токов, но и near-threshold широкий домен
+        точнее).
+        """
+        neuraltide.config.set_dtype(tf.float64)
+        c_m, g_l, e_l, v_th = 1.0, 0.1, -60.0, -45.0
+        sig_v = 6.0
+        v_ss = v_th - 0.5 * sig_v
+        v_reset = v_ss - 8.0
+        i_inj = g_l * (v_ss - e_l)
+        sig_i = sig_v * np.sqrt(2.0 * g_l * c_m)
+        pop = PhysioLIFPopulation(
+            dt=0.5,
+            params={
+                "C_m": c_m,
+                "g_L": g_l,
+                "E_L": e_l,
+                "V_th": v_th,
+                "V_reset": v_reset,
+                "tau_rp": 2.0,
+                "I_inj": i_inj,
+                "sigma_I": sig_i,
+            },
+            grid_size=250,
+            v_min=-80.0,
+        )
+        n_steps = 1200  # T = 600 мс ≥ 20·τ_rp + 5·τ_m = 90 мс
+        rates = make_rate_scan_fn(pop)(pop.get_initial_state(), n_steps).numpy()
+        n_win = round(n_steps * 0.2)
+        nu_sim = float(np.mean(rates[-n_win:]))
+        nu_ref = lif_stationary_rate(
+            i_total=i_inj,
+            sigma_i=sig_i,
+            c_m=c_m,
+            g_l=g_l,
+            e_l=e_l,
+            v_th=v_th,
+            v_reset=v_reset,
+        )
+        assert abs(nu_sim - nu_ref) / nu_ref < 0.002
+        assert np.all(np.isfinite(rates))
+        assert np.all(rates >= 0.0)
+
+    def test_suprathreshold_grid500(self):
+        """Suprathreshold (V_ss на 20 мВ выше порога): rel < 4% (grid 500).
+
+        Зеркало теста сходимости по сетке BrunelFokkerPlanck (μ=40,
+        σ=2, grid 500): в надпороговом режиме ошибка доминирует по
+        пространству (тонкий пороговый слой при σ=2 мВ на сетке),
+        и у BrunelFokkerPlanck здесь тот же класс точности (~4%).
+        """
+        neuraltide.config.set_dtype(tf.float64)
+        c_m, g_l, e_l = 1.0, 0.05, 0.0
+        v_th, v_reset = 20.0, 10.0
+        mu, sigma = 40.0, 2.0
+        i_inj = g_l * (mu - e_l)
+        sig_i = sigma * np.sqrt(g_l / c_m)
+        pop = PhysioLIFPopulation(
+            dt=0.5,
+            params={
+                "C_m": c_m,
+                "g_L": g_l,
+                "E_L": e_l,
+                "V_th": v_th,
+                "V_reset": v_reset,
+                "tau_rp": 2.0,
+                "I_inj": i_inj,
+                "sigma_I": sig_i,
+            },
+            grid_size=500,
+            v_min=-80.0,
+        )
+        n_steps = 1600  # T = 800 мс ≥ 20·τ_rp + 5·τ_m = 140 мс
+        rates = make_rate_scan_fn(pop)(pop.get_initial_state(), n_steps).numpy()
+        n_win = round(n_steps * 0.2)
+        nu_sim = float(np.mean(rates[-n_win:]))
+        nu_ref = lif_stationary_rate(
+            i_total=i_inj,
+            sigma_i=sig_i,
+            c_m=c_m,
+            g_l=g_l,
+            e_l=e_l,
+            v_th=v_th,
+            v_reset=v_reset,
+        )
+        assert abs(nu_sim - nu_ref) / nu_ref < 0.04
+        assert np.all(np.isfinite(rates))
+        assert np.all(rates >= 0.0)
