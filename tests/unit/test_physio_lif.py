@@ -12,7 +12,7 @@ from neuraltide.inputs import ConstantRateGenerator
 from neuraltide.integrators import EulerIntegrator
 from neuraltide.populations.brunel_fp import BrunelFokkerPlanck
 from neuraltide.populations.physio_lif import PhysioLIFPopulation
-from neuraltide.synapses import StaticSynapse
+from neuraltide.synapses import NMDASynapse, StaticSynapse
 
 # Канонические параметры физиологического LIF (образец PhasePrecession/lif_model.py):
 # C_m=1.0, g_L=0.1, E_L=-60, V_th=-45, V_reset=-60, tau_rp=2.0, sigma_I=0.6.
@@ -391,6 +391,59 @@ class TestPhysioLIFPopulation:
             output = network(t_seq, inputs=inputs)
             loss = tf.reduce_sum(output.firing_rates["fp"])
         grads = tape.gradient(loss, pop.trainable_variables)
+        rates = output.firing_rates["fp"].numpy()
+        assert rates.shape == (1, 300, 1)
+        assert np.all(np.isfinite(rates))
+        assert np.all(rates >= 0.0)
+        pop_state = output.final_state[0]
+        mass = float(tf.reduce_sum(pop_state[0]) * pop.dV + pop_state[1][0, 0])
+        assert mass == pytest.approx(1.0, abs=1e-4)
+        assert len(grads) == 1
+        assert grads[0] is not None
+        assert np.all(np.isfinite(grads[0].numpy()))
+
+    def test_network_nmda_synapse_gradient(self, physio_params):
+        """Сетевой smoke со штатным NMDASynapse: сеть передаёт v_mean,
+        синапс считает g·B(v_mean)·(e_r − v_mean) (Mg-блок линеаризован
+        по среднему потенциалу). Jahr–Stevens: Mgb=1/3.57, av=0.062,
+        v_ref=0; gsyn_max_nmda в mS/cm², e_r_nmda в мВ → ток uA/cm².
+        ConstantRate-вход через declare_input, 300 шагов: конечно,
+        firing_rate ≥ 0, масса ≈ 1, градиент по trainable gsyn_max_nmda
+        существует и конечен (tape поверх NetworkRNN)."""
+        pop = PhysioLIFPopulation(dt=0.5, params=physio_params, grid_size=100)
+        syn = NMDASynapse(
+            n_pre=1,
+            n_post=1,
+            dt=0.5,
+            params={
+                "gsyn_max_nmda": {
+                    "value": [[0.3]],
+                    "trainable": True,
+                    "min": 0.0,
+                    "max": 5.0,
+                },
+                "tau1_nmda": [[5.0]],
+                "tau2_nmda": [[70.0]],
+                "Mgb": [[1.0 / 3.57]],
+                "av_nmda": [[0.062]],
+                "pconn_nmda": [[1.0]],
+                "e_r_nmda": [[0.0]],
+                "v_ref": [[0.0]],
+            },
+            name="in->fp",
+        )
+        gen = ConstantRateGenerator(dt=0.5, params={"rate": 20.0})
+        graph = NetworkGraph(dt=0.5)
+        graph.declare_input("in", n_units=1)
+        graph.add_population("fp", pop)
+        graph.add_synapse("in->fp", syn, src="in", tgt="fp")
+        network = NetworkRNN(graph, integrator=EulerIntegrator())
+        t_seq = tf.constant((np.arange(300, dtype=np.float32) * 0.5)[None, :, None])
+        inputs = graph.pack_inputs({"in": gen(t_seq)})
+        with tf.GradientTape() as tape:
+            output = network(t_seq, inputs=inputs)
+            loss = tf.reduce_sum(output.firing_rates["fp"])
+        grads = tape.gradient(loss, syn.trainable_variables)
         rates = output.firing_rates["fp"].numpy()
         assert rates.shape == (1, 300, 1)
         assert np.all(np.isfinite(rates))
