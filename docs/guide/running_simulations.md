@@ -3,7 +3,8 @@
 Здесь — как запускать собранную сеть и убедиться, что прогон численно
 корректен, прежде чем обучать или калибровать параметры: выбор
 интегратора и шага, режимы интегрирования, начальные состояния, контроль
-стабильности и особые правила для модели Брюнеля. Сборка сети — в
+стабильности и особые правила для FP-популяций (`BrunelFokkerPlanck`,
+`PhysioLIFPopulation`). Сборка сети — в
 [Построении сети](building_networks.md).
 
 ## Тип данных float64 и воспроизводимость
@@ -255,6 +256,71 @@ mass = tf.reduce_sum(state[0]) * pop.dV + state[1]  # ∫P dV + p_r
   у порога, квазистатика против динамики — разобраны в разделе
   [«FP-модели в физиологических единицах: численные ловушки»](../troubleshooting.md#fp-модели-в-физиологических-единицах-численные-ловушки).
 
+## PhysioLIFPopulation
+
+**Когда использовать.** Тот же FP-фрейм, что у `BrunelFokkerPlanck`, но
+в физиологических (размерных) единицах: `C_m` [uF/cm²], `g_L`
+[mS/cm²], потенциалы [мВ], токи [uA/cm²], `tau_rp` [мс]. Дрейф-диффузия
+на сетке напряжений с поглощающим порогом `V_th`, реинжекцией
+`ν(t − τ_rp)` в `V_reset` и рефрактерной массой; домен по умолчанию
+`[V_reset, V_th]`.
+
+**Минимальный пример (автономная проверка):**
+
+```python
+from neuraltide.populations import PhysioLIFPopulation
+from neuraltide.integrators import EulerIntegrator
+
+pop = PhysioLIFPopulation(
+    dt=0.5,
+    params={
+        "C_m": 1.0,
+        "g_L": 0.1,
+        "E_L": -60.0,
+        "V_th": -45.0,
+        "V_reset": -55.0,
+        "tau_rp": 2.0,
+        "I_inj": 1.3,
+        "sigma_I": 0.6,
+    },
+    grid_size=250,
+)
+state = pop.get_initial_state()
+zero = tf.zeros([1, 1], dtype=tf.float32)
+syn = {"I_syn": zero, "g_syn": zero}
+for _ in range(2400):
+    state, _ = EulerIntegrator().step(pop, state, syn)
+rate = pop.get_firing_rate(state)
+mass = tf.reduce_sum(state[0]) * pop.dV + state[1]  # ∫P dV + p_r
+```
+
+**Типичные ошибки и ограничения:**
+
+- Eager-цикл из примера выше на этих параметрах выполняется многие
+  минуты: комбинированный CFL-критерий даёт ~138 внутренних субшагов на
+  шаг сети (2400 шагов ≈ 330 тысяч субшагов). Для интерактивной работы
+  используйте исполняемый паттерн `examples/example_physio_lif.py` —
+  тот же прогон скомпилированным через `tf.function` циклом.
+- Используйте `EulerIntegrator` или `HeunIntegrator`: буфер задержки
+  `ν(t − τ_rp)` точен для Эйлера. Остальные схемы для этой модели не
+  предназначены; network-wide режим не поддержан (как у
+  `BrunelFokkerPlanck`).
+- Связь с сетью — current-only (фаза 1): в дрейф входит только ток
+  `I_syn` [uA/cm²], суммарная проводимость `g_syn` игнорируется
+  (`β = g_L/C_m` константа). Подробности — в
+  [Популяциях](../populations.md#physiolifpopulation).
+- Контроль качества: полная вероятность `∫P dV + p_r` должна сохраняться
+  (~1), стационарная частота — совпадать с уравнением (21) Brunel (2000)
+  после подстановки `μ → E_L + I/g_L`, `σ → σ_I/√(g_L·C_m)` (около
+  порога — с точностью ~0.1% при `grid_size=250`, домен `[−80, V_th]`).
+  Готовый сценарий сравнения — `examples/example_physio_lif.py`.
+- Метод сквозного перебора сегментов (multiple shooting) для FP-популяций
+  с буфером рефрактерности не поддержан (см. ограничение у
+  `BrunelFokkerPlanck`).
+- Численные ловушки физиологических FP-моделей (домен
+  `[V_reset, V_th]`, `σ_V² = D·τ_m`, дальнепороговая сверка) — в разделе
+  [«FP-модели в физиологических единицах»](../troubleshooting.md#fp-модели-в-физиологических-единицах-численные-ловушки).
+
 ## Как проверить корректность прогона до обучения
 
 **Когда использовать.** Обязательно перед любой калибровкой или
@@ -325,7 +391,8 @@ print(report["stiffness_ratio"], report["explicit_dt_limit"], report["euler_stab
 - [Калибровка](calibration.md#верификация-задачи-до-оптимизации) —
   верификация градиентов и сходимость по `dt` задачи оптимизации;
 - [Примеры](../examples.md) — `example_06_brunel_fp.py`,
-  `example_instability_demo.py`, `example_initial_state.py`;
+  `example_physio_lif.py`, `example_instability_demo.py`,
+  `example_initial_state.py`;
 - [Решение проблем](../troubleshooting.md) — NaN, расходимость, выбор
   шага;
 - [API Reference](../api_reference.md) — сигнатуры интеграторов и

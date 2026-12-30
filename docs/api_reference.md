@@ -317,6 +317,38 @@ BrunelFokkerPlanck(
 **Состояние**: `[P, p_r, nu_buf]` (n_units = 1). Рекомендуются
 Euler/Heun (буфер задержки точен для Эйлера).
 
+### PhysioLIFPopulation
+
+```python
+class PhysioLIFPopulation(FokkerPlanckPopulation):
+```
+
+Тот же FP-фрейм в физиологических (размерных) единицах:
+`C_m·dV/dt = −g_L·(V − E_L) + I_inj + I_syn(t) + шум`; коэффициенты ядра
+α = (g_L·E_L + I_inj + I_syn)/C_m, β = g_L/C_m, D = sigma_I²/(2·C_m²);
+потенциалы [мВ], токи [uA/cm²]. Связь с сетью — current-only (фаза 1):
+в дрейф входит ток `I_syn`, `g_syn` игнорируется; домен по умолчанию
+`[V_reset, V_th]`. Стационарная частота — уравнение (21) Brunel (2000)
+с подстановкой μ → E_L + I/g_L, σ → sigma_I/√(g_L·C_m).
+
+**Конструктор**:
+```python
+PhysioLIFPopulation(
+    dt: float,
+    params: dict,
+    grid_size: int = 300,
+    v_min: float | None = None,
+    **kwargs
+)
+```
+
+**Параметры**:
+- `C_m` [uF/cm²], `g_L` [mS/cm²], `E_L` [мВ], `V_th` [мВ],
+  `V_reset` [мВ], `tau_rp` [мс], `I_inj` [uA/cm²], `sigma_I` [uA/cm²]
+
+**Состояние**: `[P, p_r, nu_buf]` (n_units = 1). Рекомендуются
+Euler/Heun; network-wide режим не поддержан.
+
 ### InputPopulation (deprecated)
 
 ```python
@@ -1945,6 +1977,7 @@ def print_summary(network, rich_library: Optional[object] = None) -> None:
 - `WilsonCowan`
 - `FokkerPlanckPopulation`
 - `BrunelFokkerPlanck`
+- `PhysioLIFPopulation`
 - `InputPopulation` (deprecated)
 
 ---
