@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 import pytest
 import tensorflow as tf
@@ -83,12 +85,68 @@ class TestPhysioLIFPopulation:
         with pytest.raises(ValueError, match="required parameter"):
             PhysioLIFPopulation(dt=0.5, params={"C_m": 1.0, "g_L": 0.1})
 
-    def test_v_min_default_is_v_reset(self, physio_params):
-        """Домен по умолчанию — [V_reset, V_th] (ловушка №1 troubleshooting)."""
-        pop = PhysioLIFPopulation(dt=0.5, params=physio_params, grid_size=300)
-        assert pop.v_min == -60.0
+    def test_v_min_default_grid_margin(self):
+        """Дефолт: v_min = min(V_reset, E_L) − 3·σ_V,
+        σ_V = sigma_I·√(1/(2·g_L·C_m)) — запас снизу от шума/входов."""
+        sigma_v = 0.6 * np.sqrt(1.0 / (2.0 * 0.1 * 1.0))
+        params = {
+            "C_m": 1.0,
+            "g_L": 0.1,
+            "E_L": -65.0,
+            "V_th": -45.0,
+            "V_reset": -60.0,
+            "tau_rp": 2.0,
+            "I_inj": 1.0,
+            "sigma_I": 0.6,
+        }
+        # E_L < V_reset: запас отсчитывается от E_L
+        pop = PhysioLIFPopulation(dt=0.5, params=params, grid_size=300)
+        assert pop.v_min == pytest.approx(-65.0 - 3.0 * sigma_v)
         assert pop.v_max == -45.0
-        assert pop.dV == pytest.approx(15.0 / 299.0)
+        # E_L == V_reset: формула min даёт тот же уровень запаса
+        pop_eq = PhysioLIFPopulation(
+            dt=0.5, params={**params, "E_L": -60.0}, grid_size=300
+        )
+        assert pop_eq.v_min == pytest.approx(-60.0 - 3.0 * sigma_v)
+
+    def test_explicit_v_min_overrides_default(self, physio_params):
+        """Явный v_min ниже min(V_reset, E_L) — без предупреждения,
+        домен переопределён."""
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            pop = PhysioLIFPopulation(
+                dt=0.5, params=physio_params, grid_size=300, v_min=-80.0
+            )
+        assert pop.v_min == -80.0
+        assert pop.v_max == -45.0
+        assert pop.dV == pytest.approx(35.0 / 299.0)
+
+    def test_explicit_v_min_without_margin_warns(self, physio_params):
+        """Явный v_min ≥ min(V_reset, E_L): UserWarning (сетка без запаса)."""
+        with pytest.warns(UserWarning, match="сетка без запаса снизу"):
+            PhysioLIFPopulation(dt=0.5, params=physio_params, grid_size=64, v_min=-60.0)
+
+    def test_explicit_v_min_e_l_below_reset_warns(self):
+        """Порог предупреждения — min(V_reset, E_L): при E_L < V_reset
+        предупреждаем и про v_min = V_reset."""
+        params = {
+            "C_m": 1.0,
+            "g_L": 0.1,
+            "E_L": -65.0,
+            "V_th": -45.0,
+            "V_reset": -60.0,
+            "tau_rp": 2.0,
+            "I_inj": 1.0,
+            "sigma_I": 0.6,
+        }
+        with pytest.warns(UserWarning, match="сетка без запаса снизу"):
+            PhysioLIFPopulation(dt=0.5, params=params, grid_size=64, v_min=-60.0)
+
+    def test_default_reset_index_inside_grid(self, physio_params):
+        """При дефолтном v_min узел V_reset — внутри сетки, не нижняя граница."""
+        pop = PhysioLIFPopulation(dt=0.5, params=physio_params, grid_size=300)
+        assert 0 < pop._reset_index < pop.grid_size - 1
+        assert pop._reset_index == round((-60.0 - pop.v_min) / pop.dV)
 
     def test_explicit_v_min_and_reset_index(self, physio_params):
         pop = PhysioLIFPopulation(

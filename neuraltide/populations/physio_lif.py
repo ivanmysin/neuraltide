@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 import tensorflow as tf
 
@@ -26,11 +28,15 @@ class PhysioLIFPopulation(FokkerPlanckPopulation):
     ([P, p_r, nu_buf], поглощающий порог, реинжекция ν(t − τ_rp) в узел
     V_reset, рефрактерная масса p_r, нормировка ∫P dV + p_r = 1).
 
-    Домен сетки по умолчанию — [V_reset, V_th] (v_min=None → v_min=V_reset):
-    классическое сведение LIF использует V_reset как отражающую нижнюю
-    границу; домен «с запасом» (например, [−80, V_th]) занижает стационарную
-    частоту (ловушка №1 раздела «FP-модели в физиологических единицах»
-    docs/troubleshooting.md).
+    Домен сетки по умолчанию — с запасом снизу:
+    v_min = min(V_reset, E_L) − 3·σ_V, где
+    σ_V = sigma_I/√(2·g_L·C_m) — стационарная дисперсия напряжения
+    (эвристика ~99.7 %). V_reset — точка реинжекции, а не граница: шум
+    и входы уводят V ниже V_reset, а при E_L < V_reset стационарная масса
+    концентрируется около V_ss ≈ E_L; узкий домен [V_reset, V_th] теряет
+    эту массу. Явный v_min переопределяет дефолт; при явном
+    v_min ≥ min(V_reset, E_L) выдаётся UserWarning («сетка без запаса
+    снизу»).
 
     Начальное распределение — гауссиана с центром min(V_ss, V_th − 3·σ_V),
     где V_ss = E_L + I_inj/g_L — стационарный потенциал покоя, и
@@ -91,10 +97,25 @@ class PhysioLIFPopulation(FokkerPlanckPopulation):
 
         # Порог задаётся параметром, поэтому сетка строится до super().__init__
         v_th = self._param_value(params, "V_th")
+        v_reset = self._param_value(params, "V_reset")
+        e_l = self._param_value(params, "E_L")
+        floor = min(v_reset, e_l)
         if v_min is None:
-            # Домен [V_reset, V_th]: V_reset — отражающая нижняя граница
-            # классического сведения LIF (ловушка №1 troubleshooting).
-            v_min = self._param_value(params, "V_reset")
+            # Дефолт: запас снизу от min(V_reset, E_L) на 3·σ_V (~99.7 %).
+            # V_reset — точка реинжекции, а не граница: шум и входы уводят
+            # V ниже V_reset, а при E_L < V_reset масса сидит около E_L.
+            c_m = self._param_value(params, "C_m")
+            g_l = self._param_value(params, "g_L")
+            sig_i = self._param_value(params, "sigma_I")
+            sigma_v = sig_i * np.sqrt(1.0 / (2.0 * g_l * c_m))
+            v_min = floor - 3.0 * sigma_v
+        elif v_min >= floor:
+            warnings.warn(
+                "PhysioLIFPopulation: сетка без запаса снизу: шум уводит "
+                "V ниже; рекомендуется v_min ≤ min(V_reset, E_L) − 3σ_V",
+                UserWarning,
+                stacklevel=2,
+            )
         super().__init__(
             n_units=1,
             dt=dt,
