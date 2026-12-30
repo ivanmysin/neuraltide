@@ -327,8 +327,9 @@ class PhysioLIFPopulation(FokkerPlanckPopulation):
 `C_m·dV/dt = −g_L·(V − E_L) + I_inj + I_syn(t) + шум`; коэффициенты ядра
 α = (g_L·E_L + I_inj + I_syn)/C_m, β = g_L/C_m, D = sigma_I²/(2·C_m²);
 потенциалы [мВ], токи [uA/cm²]. Связь с сетью — current-only (фаза 1):
-в дрейф входит ток `I_syn`, `g_syn` игнорируется; домен по умолчанию
-`[V_reset, V_th]`. Стационарная частота — уравнение (21) Brunel (2000)
+в дрейф входит ток `I_syn`, `g_syn` игнорируется; домен по умолчанию —
+с запасом снизу: `[min(V_reset, E_L) − 3σ_V, V_th]`,
+σ_V = sigma_I/√(2·g_L·C_m). Стационарная частота — уравнение (21) Brunel (2000)
 с подстановкой μ → E_L + I/g_L, σ → sigma_I/√(g_L·C_m).
 
 **Конструктор**:
