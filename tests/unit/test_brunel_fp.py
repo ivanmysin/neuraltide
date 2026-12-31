@@ -4,6 +4,7 @@ import tensorflow as tf
 from scipy.integrate import quad
 from scipy.special import erfcx
 
+import neuraltide.config
 from neuraltide.core.network import NetworkGraph, NetworkRNN
 from neuraltide.integrators import EulerIntegrator
 from neuraltide.populations.brunel_fp import BrunelFokkerPlanck
@@ -171,6 +172,20 @@ class TestBrunelFokkerPlanck:
             state = step_n(pop.get_initial_state(), 1200)
             rates.append(pop.get_firing_rate(state).numpy()[0, 0])
         assert rates[1] > rates[0]
+
+    def test_observables_v_mean_uses_active_mass(self, brunel_params):
+        neuraltide.config.set_dtype(tf.float64)
+        pop = BrunelFokkerPlanck(
+            dt=0.5, params=brunel_params, grid_size=101, v_min=-80.0
+        )
+        state = pop.get_initial_state()
+        P = tf.tensor_scatter_nd_update(
+            tf.zeros_like(state[0]), [[0, 20]], tf.constant([0.5], tf.float64)
+        )
+        state = [P, tf.constant([[0.5]], tf.float64), state[2]]
+        assert pop.observables(state)["v_mean"].numpy()[0, 0] == pytest.approx(
+            -60.0, abs=1e-12
+        )
 
     def test_observables(self, brunel_params):
         pop = BrunelFokkerPlanck(

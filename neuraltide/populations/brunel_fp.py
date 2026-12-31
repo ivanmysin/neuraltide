@@ -198,9 +198,13 @@ class BrunelFokkerPlanck(FokkerPlanckPopulation):
         dtype = neuraltide.config.get_dtype()
         P = state[0]
         dV = tf.constant(self.dV, dtype=dtype)
-        # Масса и средний V — per-batch (по последней оси сетки).
-        mass = tf.reduce_sum(P, axis=-1) * dV + state[1][:, 0]  # [B]
-        v_mean = tf.reduce_sum(self._v_grid * P, axis=-1) * dV / tf.maximum(mass, 1e-9)
+        # Средний V активной (не рефрактерной) массы — per-batch.
+        active_mass = tf.reduce_sum(P, axis=-1) * dV  # [B]
+        v_mean = (
+            tf.reduce_sum(self._v_grid * P, axis=-1)
+            * dV
+            / tf.maximum(active_mass, 1e-9)
+        )
         return {
             "firing_rate": self.get_firing_rate(state),
             "v_mean": tf.reshape(v_mean, [-1, 1]),

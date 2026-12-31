@@ -64,9 +64,10 @@ continuity-член, затем цепное правило через хелп�
     chain-градиента по shooting-записям реализованы в модуле поверх
     тех же примитивов ParameterSpace.
 
-Честный отказ: при наличии в графе BrunelFokkerPlanck конструктор
-поднимает NotImplementedError (буфер задержки ν(t−τ_rp) и внутреннее
-CFL-субшагивание несовместимы с точной сегментацией горизонта).
+Честный отказ: при наличии в графе BrunelFokkerPlanck или
+PhysioLIFPopulation конструктор поднимает NotImplementedError (буфер
+задержки ν(t−τ_rp) и внутреннее CFL-субшагивание несовместимы с точной
+сегментацией горизонта).
 
 Контракт мутации модели унаследован от CalibrationProblem: phi=None не
 трогает модель (pack(None) при shooting-записях невозможен — передайте
@@ -106,7 +107,7 @@ from neuraltide.optimization.problem import (
 )
 from neuraltide.optimization.results import Evaluation
 from neuraltide.optimization.transforms import IdentityTransform
-from neuraltide.populations import BrunelFokkerPlanck
+from neuraltide.populations import BrunelFokkerPlanck, PhysioLIFPopulation
 
 __all__ = [
     "MultipleShootingProblem",
@@ -115,7 +116,7 @@ __all__ = [
 ]
 
 # Популяции, несовместимые с точной сегментацией прогона (явный список).
-_UNSUPPORTED_POPULATIONS = (BrunelFokkerPlanck,)
+_UNSUPPORTED_POPULATIONS = (BrunelFokkerPlanck, PhysioLIFPopulation)
 
 _GAP_ZERO = {"max": 0.0, "mean": 0.0, "l2": 0.0}
 

@@ -49,8 +49,9 @@ class PhysioLIFPopulation(FokkerPlanckPopulation):
     популяция потребляет только синаптический ток; используйте
     синаптические модели, выдающие ток в абсолютных единицах.
 
-    Дискретизация и внутреннее CFL-субшагивание — конечно-объёмная схема
-    базового класса. Задержка рефрактерности ν(t − τ_rp) хранится в
+    Дискретизация — конечно-объёмная схема базового класса; комбинированное
+    CFL-субшагивание пересчитывается на каждом шаге по актуальным параметрам
+    и I_syn. Задержка рефрактерности ν(t − τ_rp) хранится в
     кольцевом буфере из n_delay = τ_rp/dt шагов; поэтому производная
     буфера корректна для метода Эйлера (рекомендуется EulerIntegrator
     или HeunIntegrator).
@@ -143,33 +144,6 @@ class PhysioLIFPopulation(FokkerPlanckPopulation):
         # Длина буфера задержки рефрактерности (в шагах dt)
         self._n_delay = max(1, round(self._param_value(self._params, "tau_rp") / dt))
 
-        # Внутреннее субшагивание для устойчивости явной конечно-объёмной
-        # схемы. Базовый _cfl_substepping() оценивает диффузионный и
-        # адвективный Куранта раздельно (2·D·h ≤ dV², |u|·h ≤ dV), но
-        # совместная явная схема «центральная диффузия + upwind-дрейф»
-        # устойчива только при комбинированном условии
-        # 2·D·h/dV² + |u|·h/dV ≤ 1, т.е. h ≤ dV²/(2·D + |u|·dV).
-        # На узком домене [V_reset, V_th] раздельный критерий недостаточен
-        # (сеточная неустойчивость и рост массы), поэтому здесь — свой,
-        # комбинированный расчёт субшагов. |u| = |β·V − α| оценивается
-        # в худшей точке сетки при начальных параметрах.
-        c_m = self._param_value(self._params, "C_m")
-        g_l = self._param_value(self._params, "g_L")
-        sig_i = self._param_value(self._params, "sigma_I")
-        i_inj = self._param_value(self._params, "I_inj")
-        D0 = sig_i * sig_i / (2.0 * c_m * c_m)
-        beta0 = g_l / c_m
-        alpha0 = (g_l * self._param_value(self._params, "E_L") + i_inj) / c_m
-        span = v_th - v_min
-        u_max = max(
-            beta0 * span,
-            abs(beta0 * v_min - alpha0),
-            abs(beta0 * v_th - alpha0),
-        )
-        dt_lim = self.dV * self.dV / (2.0 * D0 + u_max * self.dV)
-        self._n_sub = max(1, int(np.ceil(dt / (0.9 * dt_lim))))
-        self._dt_sub = dt / self._n_sub
-
         self.state_size = [
             tf.TensorShape([1, self.grid_size]),
             tf.TensorShape([1, 1]),
@@ -204,11 +178,33 @@ class PhysioLIFPopulation(FokkerPlanckPopulation):
                     f"PhysioLIFPopulation: required parameter '{name}' "
                     f"not found in params."
                 )
+        for name in ("C_m", "g_L"):
+            if cls._param_value(params, name) <= 0.0:
+                raise ValueError(f"PhysioLIFPopulation: {name} must be > 0.")
+        if cls._param_value(params, "sigma_I") < 0.0:
+            raise ValueError("PhysioLIFPopulation: sigma_I must be >= 0.")
+        if cls._param_value(params, "V_reset") >= cls._param_value(params, "V_th"):
+            raise ValueError("PhysioLIFPopulation: V_reset must be < V_th.")
 
     def _diffusion(self, dtype) -> TensorType:
         c_m = tf.cast(self.C_m[0], dtype)
         sigma = tf.cast(self.sigma_I[0], dtype)
         return sigma * sigma / (2.0 * c_m * c_m)
+
+    def _dynamic_cfl_substeps(
+        self,
+        alpha: TensorType,
+        beta: TensorType,
+        D: TensorType,
+        dtype: tf.DType,
+    ) -> TensorType:
+        dV = tf.constant(self.dV, dtype=dtype)
+        dt = tf.constant(self.dt, dtype=dtype)
+        v_face = 0.5 * (self._v_grid[:, 1:] + self._v_grid[:, :-1])
+        drift = beta * v_face - alpha[:, tf.newaxis]
+        max_drift = tf.reduce_max(tf.abs(drift))
+        n_sub = tf.math.ceil(dt * (2.0 * D + max_drift * dV) / (0.9 * dV * dV))
+        return tf.maximum(tf.cast(n_sub, tf.int32), 1)
 
     def _fp_coefficients(
         self,
@@ -257,9 +253,13 @@ class PhysioLIFPopulation(FokkerPlanckPopulation):
         dtype = neuraltide.config.get_dtype()
         P = state[0]
         dV = tf.constant(self.dV, dtype=dtype)
-        # Масса и средний V — per-batch (по последней оси сетки).
-        mass = tf.reduce_sum(P, axis=-1) * dV + state[1][:, 0]  # [B]
-        v_mean = tf.reduce_sum(self._v_grid * P, axis=-1) * dV / tf.maximum(mass, 1e-9)
+        # Средний V активной (не рефрактерной) массы — per-batch.
+        active_mass = tf.reduce_sum(P, axis=-1) * dV  # [B]
+        v_mean = (
+            tf.reduce_sum(self._v_grid * P, axis=-1)
+            * dV
+            / tf.maximum(active_mass, 1e-9)
+        )
         return {
             "firing_rate": self.get_firing_rate(state),
             "v_mean": tf.reshape(v_mean, [-1, 1]),

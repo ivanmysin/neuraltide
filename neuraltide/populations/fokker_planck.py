@@ -120,6 +120,16 @@ class FokkerPlanckPopulation(PopulationModel):
         n_sub = max(1, int(np.ceil(dt / dt_sub)))
         return n_sub, dt / n_sub
 
+    def _dynamic_cfl_substeps(
+        self,
+        alpha: TensorType,
+        beta: TensorType,
+        D: TensorType,
+        dtype: tf.DType,
+    ) -> TensorType | None:
+        """Динамическое число субшагов; None сохраняет статический путь."""
+        return None
+
     def derivatives(
         self,
         state: StateList,
@@ -131,7 +141,7 @@ class FokkerPlanckPopulation(PopulationModel):
 
         dV = tf.constant(self.dV, dtype=dtype)
         dt = tf.constant(self.dt, dtype=dtype)
-        h = tf.constant(self._dt_sub, dtype=dtype)
+        n_sub_dynamic = self._dynamic_cfl_substeps(alpha, beta, D, dtype)
 
         nu_delayed = nu_buf[:, 0:1]  # ν(t − τ_rp), 1/мс
 
@@ -143,12 +153,30 @@ class FokkerPlanckPopulation(PopulationModel):
         # порог по субшагам — для точной бухгалтерии массы в p_r.
         P_work = P
         nu_acc = tf.zeros_like(nu_delayed)
-        for _ in range(self._n_sub):
-            P_work, nu_sub = self._euler_substep(
-                P_work, alpha, beta, D, nu_delayed, dV, h
+        if n_sub_dynamic is None:
+            h = tf.constant(self._dt_sub, dtype=dtype)
+            for _ in range(self._n_sub):
+                P_work, nu_sub = self._euler_substep(
+                    P_work, alpha, beta, D, nu_delayed, dV, h
+                )
+                P_work = tf.maximum(P_work, 0.0)
+                nu_acc += nu_sub * h
+        else:
+            n_sub = tf.maximum(tf.cast(n_sub_dynamic, tf.int32), 1)
+            h = dt / tf.cast(n_sub, dtype)
+
+            def body(i, P_body, nu_body):
+                P_body, nu_sub = self._euler_substep(
+                    P_body, alpha, beta, D, nu_delayed, dV, h
+                )
+                P_body = tf.maximum(P_body, 0.0)
+                return i + 1, P_body, nu_body + nu_sub * h
+
+            _, P_work, nu_acc = tf.while_loop(
+                lambda i, _P, _nu: i < n_sub,
+                body,
+                (tf.constant(0, dtype=tf.int32), P_work, nu_acc),
             )
-            P_work = tf.maximum(P_work, 0.0)
-            nu_acc += nu_sub * h
         nu_now = nu_acc / dt
 
         dP = (P_work - P) / dt

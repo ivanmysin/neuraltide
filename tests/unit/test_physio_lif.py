@@ -85,6 +85,23 @@ class TestPhysioLIFPopulation:
         with pytest.raises(ValueError, match="required parameter"):
             PhysioLIFPopulation(dt=0.5, params={"C_m": 1.0, "g_L": 0.1})
 
+    @pytest.mark.parametrize(
+        ("name", "value"),
+        [
+            ("C_m", 0.0),
+            ("C_m", -1.0),
+            ("g_L", 0.0),
+            ("g_L", -0.1),
+            ("sigma_I", -0.1),
+            ("V_reset", -45.0),
+        ],
+    )
+    def test_invalid_parameter_domain_raises(self, physio_params, name, value):
+        with pytest.raises(ValueError, match=name):
+            PhysioLIFPopulation(
+                dt=0.5, params={**physio_params, name: value}, grid_size=100
+            )
+
     def test_v_min_default_grid_margin(self):
         """Дефолт: v_min = min(V_reset, E_L) − 3·σ_V,
         σ_V = sigma_I·√(1/(2·g_L·C_m)) — запас снизу от шума/входов."""
@@ -302,6 +319,95 @@ class TestPhysioLIFPopulation:
         assert len(grads) == 1
         assert grads[0] is not None
         assert np.all(np.isfinite(grads[0].numpy()))
+
+    @staticmethod
+    def _assert_stable_euler_step(pop, state, i_syn=0.0):
+        neuraltide.config.set_dtype(tf.float64)
+        zero = tf.zeros([1, 1], dtype=tf.float64)
+        syn = {
+            "I_syn": tf.constant([[i_syn]], dtype=tf.float64),
+            "g_syn": zero,
+        }
+        new_state, _ = EulerIntegrator().step(pop, state, syn)
+        P, p_r, _ = new_state
+        mass = float(tf.reduce_sum(P) * pop.dV + p_r[0, 0])
+        assert np.all(np.isfinite(P.numpy()))
+        assert mass == pytest.approx(1.0, abs=1e-8)
+
+    def test_cfl_sigma_assign_10_conserves_mass(self, physio_params):
+        neuraltide.config.set_dtype(tf.float64)
+        pop = PhysioLIFPopulation(dt=0.5, params=physio_params, grid_size=100)
+        state = pop.get_initial_state()
+        pop.sigma_I.assign([10.0])
+        self._assert_stable_euler_step(pop, state)
+
+    @pytest.mark.parametrize(
+        ("name", "value"),
+        [("C_m", 0.2), ("g_L", 2.0), ("I_inj", 100.0)],
+    )
+    def test_cfl_recomputes_after_parameter_assign(self, physio_params, name, value):
+        neuraltide.config.set_dtype(tf.float64)
+        pop = PhysioLIFPopulation(dt=0.5, params=physio_params, grid_size=100)
+        state = pop.get_initial_state()
+        getattr(pop, name).assign([value])
+        self._assert_stable_euler_step(pop, state)
+
+    def test_cfl_strong_current_conserves_mass(self, physio_params):
+        neuraltide.config.set_dtype(tf.float64)
+        pop = PhysioLIFPopulation(dt=0.5, params=physio_params, grid_size=100)
+        self._assert_stable_euler_step(pop, pop.get_initial_state(), i_syn=100.0)
+
+    def test_trainable_sigma_gradient_after_assign(self, physio_params):
+        neuraltide.config.set_dtype(tf.float64)
+        params = {
+            **physio_params,
+            "sigma_I": {"value": 0.6, "trainable": True, "min": 0.0},
+        }
+        pop = PhysioLIFPopulation(dt=0.5, params=params, grid_size=100)
+        state = pop.get_initial_state()
+        pop.sigma_I.assign([10.0])
+        zero = tf.zeros([1, 1], dtype=tf.float64)
+        syn = {"I_syn": zero, "g_syn": zero}
+        with tf.GradientTape() as tape:
+            new_state, _ = EulerIntegrator().step(pop, state, syn)
+            loss = tf.reduce_sum(pop.get_firing_rate(new_state))
+        grad = tape.gradient(loss, pop.sigma_I)
+        mass = float(tf.reduce_sum(new_state[0]) * pop.dV + new_state[1][0, 0])
+        assert mass == pytest.approx(1.0, abs=1e-8)
+        assert grad is not None
+        assert np.all(np.isfinite(grad.numpy()))
+
+    def test_cfl_tf_function_after_sigma_assign(self, physio_params):
+        neuraltide.config.set_dtype(tf.float64)
+        pop = PhysioLIFPopulation(dt=0.5, params=physio_params, grid_size=100)
+        state = pop.get_initial_state()
+        pop.sigma_I.assign([10.0])
+        zero = tf.zeros([1, 1], dtype=tf.float64)
+        syn = {"I_syn": zero, "g_syn": zero}
+        integrator = EulerIntegrator()
+
+        @tf.function
+        def step(state):
+            return integrator.step(pop, state, syn)[0]
+
+        new_state = step(state)
+        mass = float(tf.reduce_sum(new_state[0]) * pop.dV + new_state[1][0, 0])
+        assert np.all(np.isfinite(new_state[0].numpy()))
+        assert mass == pytest.approx(1.0, abs=1e-8)
+
+    def test_observables_v_mean_uses_active_mass(self, physio_params):
+        neuraltide.config.set_dtype(tf.float64)
+        pop = PhysioLIFPopulation(
+            dt=0.5, params=physio_params, grid_size=36, v_min=-80.0
+        )
+        state = pop.get_initial_state()
+        P = tf.tensor_scatter_nd_update(
+            tf.zeros_like(state[0]), [[0, 20]], tf.constant([0.5], tf.float64)
+        )
+        state = [P, tf.constant([[0.5]], tf.float64), state[2]]
+        assert pop.observables(state)["v_mean"].numpy()[0, 0] == pytest.approx(
+            -60.0, abs=1e-12
+        )
 
     def test_observables(self, physio_params):
         pop = PhysioLIFPopulation(dt=0.5, params=physio_params, grid_size=100)
@@ -539,19 +645,23 @@ class TestPhysioLIFCrossFrame:
         assert float(beta_p) == pytest.approx(1.0 / self.TAU, rel=1e-15)
         assert float(d_p) == pytest.approx(self.SIGMA**2 / (2.0 * self.TAU), rel=1e-15)
 
-    def test_trajectories_bit_equivalent(self):
+    def test_trajectories_bit_equivalent(self, monkeypatch):
         """200 шагов Эйлера (dt=0.5) от общего начального состояния:
         ν/mass/v_mean на шагах 50/100/200 совпадают до 1e-12, масса
         conservation (∫P dV + p_r = 1) держится на протяжении прогона.
 
         CFL-субшагивание — внутренний стабилизатор явной схемы, а не
         часть математического фрейма: критерий brunel раздельный
-        (n_sub=7 в этой геометрии), physio — комбинированный (n_sub=9),
+        (n_sub=7 в этой геометрии), physio — динамический комбинированный,
         и при разном дроблении дискретные траектории расходятся на
-        ~5e-3 (проверено численно). Фиксируем общий n_sub — тогда
-        совпадение битовое (worst diff = 0).
+        ~5e-3 (проверено численно). Здесь отключаем динамический критерий
+        и фиксируем общий n_sub — тогда совпадение битовое (worst diff = 0).
+        Динамический путь проверен отдельными CFL-регрессиями.
         """
         brunel, physio = self._make_pair()
+        monkeypatch.setattr(
+            physio, "_dynamic_cfl_substeps", lambda alpha, beta, D, dtype: None
+        )
         physio._n_sub = brunel._n_sub
         physio._dt_sub = brunel._dt_sub
         integrator = EulerIntegrator()
