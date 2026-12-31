@@ -10,7 +10,7 @@ NeuralTide — Python-библиотека для дифференцируемо
 
 ## Возможности
 
-- **Популяционные модели**: Izhikevich mean-field, Wilson–Cowan (rate model), Fokker–Planck (Brunel 2000, модель A)
+- **Популяционные модели**: Izhikevich mean-field, Wilson–Cowan (rate model), Fokker–Planck (Brunel 2000, модель A, и PhysioLIF в физиологических единицах)
 - **Синаптическая динамика**: Tsodyks–Markram (STP), NMDA с Mg²⁺ блоком, SecondOrder (двойная экспонента), статические и композитные синапсы
 - **Входные генераторы**: Sinusoidal, ConstantRate, VonMises, PlaceField (клетки места с фазовой прецессией)
 - **Интеграторы**: Euler, Heun, RK4; режимы split и network-wide для связанной сети

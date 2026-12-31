@@ -309,7 +309,7 @@ VonMisesGenerator(
 | `freq` | float/list | Частота тета-ритма | Гц |
 | `phase` | float/list | Начальная фаза | рад |
 
-**Примечание**: Параметр `R` не является обучаемым — он используется только для вычисления `kappa`, который сохраняется как константа.
+`R` может быть обучаемым: задайте `{"value": ..., "trainable": True, "min": 0.0, "max": 1.0}`. Значение `kappa` пересчитывается из текущего `R` при каждом вызове генератора.
 
 ### call() сигнатура
 
@@ -372,9 +372,9 @@ gen = VonMisesGenerator(
         "constraint": ...,
         "units": "Hz",
     },
-    "kappa": {
+    "R": {
         "shape": (n_units,),
-        "trainable": False,
+        "trainable": ...,
         "constraint": ...,
         "units": "dimensionless",
     },
@@ -521,9 +521,11 @@ output = network(t_seq, inputs=inputs)
 ### Шаблон
 
 ```python
+from typing import Any, Dict
+
 import tensorflow as tf
 from neuraltide.core.base import BaseInputGenerator
-from neuraltide.core.types import TensorType, Dict, Any
+from neuraltide.core.types import TensorType
 
 
 class MyGenerator(BaseInputGenerator):
@@ -536,7 +538,7 @@ class MyGenerator(BaseInputGenerator):
         self.param1 = self._make_param(self._params, "param1")
         self.param2 = self._make_param(self._params, "param2")
 
-    def call(self, t: TensorType) -> TensorType:
+    def call(self, t: TensorType, extra_inputs: TensorType | None = None) -> TensorType:
         """
         Args:
             t: время в мс. shape [batch, T, 1], [batch, T] или [T]

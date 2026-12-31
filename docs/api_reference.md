@@ -115,6 +115,8 @@ class SynapseModel(tf.keras.layers.Layer):
 - `_make_param(params, name) -> tf.Variable`
 - `get_initial_state(batch_size=1) -> StateList`
 - `forward(pre_firing_rate, post_voltage, state, dt) -> (Dict, StateList)`
+- `derivatives(state, pre_firing_rate, post_voltage) -> StateList`
+- `compute_current(state, pre_firing_rate, post_voltage) -> Dict`
 - `parameter_spec -> Dict`
 
 ### BaseInputGenerator
@@ -129,7 +131,8 @@ class BaseInputGenerator(tf.keras.layers.Layer):
 
 **Методы**:
 - `_make_param(params, name) -> tf.Variable`
-- `call(t) -> TensorType`
+- `call(t, extra_inputs=None) -> TensorType` — принимает `t` формы
+  `[B, T, 1]`, `[B, T]` или `[T]`, возвращает `[B, T, n_units]`
 - `parameter_spec -> Dict`
 
 ---
@@ -191,7 +194,7 @@ NetworkRNN(
   прямой прогон компилируется для всех встроенных интеграторов.
 
 **Методы**:
-- `call(t_sequence, inputs=None, initial_state=None) -> NetworkOutput` —
+- `call(t_sequence, inputs=None, initial_state=None, training=None, chunk_length=None, chunk_grad='checkpointed', return_rates=True) -> NetworkOutput` —
   поддерживается произвольный batch B ≥ 1 (состояния `[B, n]`, токи
   `[B, n_post]`; один батч-прогон == B индивидуальным с общим протоколом;
   `initial_state=None` broadcast'ит per-sample состояние на B);
@@ -326,9 +329,13 @@ class PhysioLIFPopulation(FokkerPlanckPopulation):
 Тот же FP-фрейм в физиологических (размерных) единицах:
 `C_m·dV/dt = −g_L·(V − E_L) + I_inj + I_syn(t) + шум`; коэффициенты ядра
 α = (g_L·E_L + I_inj + I_syn)/C_m, β = g_L/C_m, D = sigma_I²/(2·C_m²);
-потенциалы [мВ], токи [uA/cm²]. Связь с сетью — current-only (фаза 1):
-в дрейф входит ток `I_syn`, `g_syn` игнорируется; домен по умолчанию —
-с запасом снизу: `[min(V_reset, E_L) − 3σ_V, V_th]`,
+потенциалы [мВ], токи [uA/cm²]. В `nmda_mode='mean'` (по умолчанию) в
+дрейф входит полный `I_syn`, а Mg-блок NMDA вычисляется по `v_mean`.
+В `nmda_mode='grid'` из дрейфа вычитается `I_nmda_mean`, а pre-block
+`g_nmda·B(V)·(E_NMDA−V)/C_m` добавляется на каждой грани сетки и в
+dynamic CFL. Число внутренних шагов вычисляется независимо для каждого
+batch-слота; `v_mean` нормируется на активную (нерефрактерную) массу.
+Домен по умолчанию: `[min(V_reset, E_L) − 3σ_V, V_th]`,
 σ_V = sigma_I/√(2·g_L·C_m). Стационарная частота — уравнение (21) Brunel (2000)
 с подстановкой μ → E_L + I/g_L, σ → sigma_I/√(g_L·C_m).
 
@@ -339,13 +346,19 @@ PhysioLIFPopulation(
     params: dict,
     grid_size: int = 300,
     v_min: float | None = None,
+    name: str = "physio_lif",
+    nmda_mode: str = "mean",
     **kwargs
 )
 ```
 
 **Параметры**:
 - `C_m` [uF/cm²], `g_L` [mS/cm²], `E_L` [мВ], `V_th` [мВ],
-  `V_reset` [мВ], `tau_rp` [мс], `I_inj` [uA/cm²], `sigma_I` [uA/cm²]
+  `V_reset` [мВ], `tau_rp` [мс], `I_inj` [uA/cm²], `sigma_I` [uA/cm²];
+- опциональные для `nmda_mode='grid'`: `E_NMDA=0` [мВ], `Mg=1` [мМ],
+  `gamma_Mg=0.062` [1/мВ]. Все входящие NMDA-проекции должны использовать
+  эквивалентный population-wide закон (`Mgb=Mg/3.57`, `av_nmda=gamma_Mg`,
+  `v_ref=0`, `e_r_nmda=E_NMDA`).
 
 **Состояние**: `[P, p_r, nu_buf]` (n_units = 1). Рекомендуются
 Euler/Heun; network-wide режим не поддержан.
@@ -408,6 +421,7 @@ NMDASynapse(
     n_post: int,
     dt: float,
     params: dict,
+    shared_gsyn: bool = False,
     **kwargs
 )
 ```
@@ -415,6 +429,14 @@ NMDASynapse(
 **Параметры**:
 - `gsyn_max_nmda`, `tau1_nmda`, `tau2_nmda`, `Mgb`, `av_nmda`
 - `pconn_nmda`, `e_r_nmda`, `v_ref`
+- `shared_gsyn=True` требует скалярный `gsyn_max_nmda` и хранит его формы
+  `(1, 1)` с broadcast на все пары.
+
+`compute_current()`/`forward()` возвращают `I_syn`, `g_syn`, pre-block
+`g_nmda` и `I_nmda_mean == I_syn`. Последние два канала используются
+`PhysioLIFPopulation(nmda_mode='grid')`; см.
+[populations.md](populations.md#physiolifpopulation) и пример
+[`example_syn_nmda.py`](../examples/example_syn_nmda.py).
 
 ### TsodyksMarkramSynapse
 
@@ -536,7 +558,22 @@ VonMisesGenerator(
 ```
 
 **Параметры**:
-- `mean_rate`, `R`, `freq`, `phase`
+- `mean_rate`, `R`, `freq`, `phase`; `R` может быть обучаемым, `kappa`
+  пересчитывается при каждом вызове.
+
+### PlaceFieldGenerator
+
+```python
+from neuraltide.inputs import PlaceFieldGenerator, peak_time_to_phases
+```
+
+Генератор клеток места с тета-модуляцией и фазовой прецессией. Принимает
+`extra_inputs` с координатами `(x, y)` или `(x, y, vx, vy)` и возвращает
+`[B, T, n_units]`. Полный набор параметров и единицы — в
+[inputs.md](inputs.md#placefieldgenerator), исполняемый пример — в
+[`example_place_field_phase_precession.py`](../examples/example_place_field_phase_precession.py).
+`peak_time_to_phases(t_peak_ms, freq_hz)` возвращает фазы для VonMises,
+Sinusoidal и PlaceField с учётом их разных знаковых конвенций.
 
 ---
 
@@ -623,17 +660,10 @@ class MinMaxConstraint(tf.keras.constraints.Constraint):
 MinMaxConstraint(min_val: Optional[float], max_val: Optional[float])
 ```
 
-### NonNegConstraint
-
-```python
-class NonNegConstraint(tf.keras.constraints.Constraint):
-```
-
-### UnitIntervalConstraint
-
-```python
-class UnitIntervalConstraint(tf.keras.constraints.Constraint):
-```
+Границы в пользовательском `params` задаются ключами `min`/`max`; для
+`trainable=True` они преобразуются в `MinMaxConstraint`. Строки в поле
+`parameter_spec['constraint']` являются legacy-метаданными, а не публичными
+классами — см. [constraints.md](constraints.md#строки-constraint-в-parameter_spec).
 
 ---
 
@@ -792,7 +822,9 @@ BrainModelKeras(
 ```
 
 **Методы**:
-- `call(inputs, training=False, initial_state=None) -> NetworkOutput`
+- `call(inputs, training=False, initial_state=None) -> NetworkOutput`;
+  двумерный вход получает B=1, у трёхмерного обёртка берёт только `inputs[0]`.
+  Для батч-прогона B>1 используйте `NetworkRNN` напрямую.
 - `train_step(data) -> Dict`
 - `test_step(data) -> Dict`
 
@@ -875,8 +907,8 @@ Trainer(
   включайте `jit_compile` у обоих или ни у кого.
 
 **Методы**:
-- `fit(t_sequence, inputs=None, epochs, verbose=1) -> History`
-- `predict(t_sequence, inputs) -> NetworkOutput`
+- `fit(t_sequence, inputs=None, epochs=10, callbacks=None, verbose=1, initial_state=None) -> TrainingHistory`
+- `predict(t_sequence, inputs, chunk_length=None, chunk_grad='checkpointed') -> NetworkOutput`
 - `export_results(path, format="json")` — экспорт результатов в JSON/CSV
 
 ### CompositeLoss
@@ -1320,7 +1352,7 @@ class MultiExperimentProblem:
     # compiled=True: отдельное скомпилированное ядро на обучающий
     # эксперимент (см. CalibrationProblem), суммы потерь/градиентов —
     # eager-сложение снаружи; simulate/validate — eager в обоих режимах
-    # vectorize=True (этап 3): обучающие эксперименты одним батч-прогоном
+    # vectorize=True: обучающие эксперименты одним батч-прогоном
     # (одинаковые T и профиль входов обязательны). Потеря/градиент —
     # СРЕДНЕЕ по экспериментам (цикловой режим — сумма): переключение режимов
     # меняет масштаб loss/grad в E раз. n_forward += 1 за батч-операцию.

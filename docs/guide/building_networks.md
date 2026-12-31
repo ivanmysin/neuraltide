@@ -427,6 +427,10 @@ graph.validate()
 **Минимальный пример:**
 
 ```python
+import tensorflow as tf
+import neuraltide.inputs
+import neuraltide.populations
+import neuraltide.synapses
 from neuraltide.config.schema import (
     InputConfig,
     NetworkConfig,
@@ -491,20 +495,14 @@ network, generators = build_network_from_config(config)
 
 **Типичные ошибки и ограничения:**
 
-- Фабрика возвращает только `(network, generators)` и не отдаёт наружу
-  построенный `NetworkGraph`. Чтобы упаковать входы для прогона,
-  соберите ту же раскладку входов на собственном графе (порядок объявлений
-  должен совпадать с `config.inputs`):
+- Фабрика возвращает `(network, generators)`. Порядок `generators`
+  совпадает с `config.inputs`, поэтому входы для прогона собираются
+  конкатенацией в том же порядке:
 
   ```python
-  graph = NetworkGraph(dt=0.5)
-  for name, gen in generators.items():
-      graph.declare_input(name, n_units=gen.n_units)
-  inputs = graph.pack_inputs({name: gen(t_seq) for name, gen in generators.items()})
+  inputs = tf.concat([gen(t_seq) for gen in generators.values()], axis=-1)
+  output = network(t_seq, inputs=inputs)
   ```
-
-  Если упаковка входов — центральная часть сценария, удобнее собирать
-  сеть вручную через `NetworkGraph`.
 - Имена классов — строки из реестров; неизвестное имя — `ValueError`.
 - Параметры генератора вкладываются как `{"dt": ..., "params": {...}}`;
   параметры синапса должны включать `n_pre`/`n_post`.

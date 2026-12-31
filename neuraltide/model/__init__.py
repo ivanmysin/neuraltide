@@ -72,14 +72,16 @@ class BrainModelKeras(tf.keras.Model):
 
         Args:
             inputs: [T, total_input_units] или [batch, T, total_input_units]
-                firing rates входов. NetworkRNN поддерживает batch=1.
+                firing rates входов. Двумерный вход получает batch-ось 1;
+                у трёхмерного используется только inputs[0], результат — B=1.
+                Для батч-прогона B>1 вызывайте NetworkRNN напрямую.
             training: флаг обучения
-            initial_state: начальное состояние (опционально)
+            initial_state: начальное состояние для прогона B=1 (опционально)
 
         Returns:
             NetworkOutput
         """
-        # NetworkRNN поддерживает batch=1. Приводим к [1, T, total_units].
+        # Обёртка работает с одним слотом; NetworkRNN напрямую поддерживает B>1.
         if inputs.shape.rank == 2:
             # [T, units] -> [1, T, units]
             inputs = inputs[tf.newaxis]

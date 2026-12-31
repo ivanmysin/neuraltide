@@ -62,6 +62,10 @@ output3 = network(t_seq, inputs=inputs, initial_state=(init_pop, init_syn))
 / `neuraltide.inputs`):
 
 ```python
+import tensorflow as tf
+import neuraltide.inputs
+import neuraltide.populations
+import neuraltide.synapses
 from neuraltide.config.schema import (
     NetworkConfig,
     PopulationConfig,
@@ -120,7 +124,7 @@ config = NetworkConfig(
 network, generators = build_network_from_config(config)
 
 t_seq = tf.constant(np.arange(0, 1000, 0.5)[None, :, None])
-inputs = graph.pack_inputs({name: gen(t_seq) for name, gen in generators.items()})
+inputs = tf.concat([gen(t_seq) for gen in generators.values()], axis=-1)
 output = network(t_seq, inputs=inputs)
 ```
 
@@ -135,6 +139,7 @@ output = network(t_seq, inputs=inputs)
 | Пользовательская популяция | [`example_03_custom_population.py`](../examples/example_03_custom_population.py) | Как наследовать `PopulationModel` (минимальная rate-модель `τ·dr/dt = −r + tanh(I_ext + I_syn)`) и подключить её к сети |
 | Fokker-Planck | [`example_04_fokker_planck.py`](../examples/example_04_fokker_planck.py) | Пользовательская FP-модель с процессом Орнштейна–Уленбека |
 | Brunel Fokker-Planck | [`example_06_brunel_fp.py`](../examples/example_06_brunel_fp.py) | `BrunelFokkerPlanck`: сходимость к стационарной частоте, сравнение с аналитическим решением Brunel (2000), сохранение полной вероятности ∫P dV + p_r = 1 |
+| PhysioLIF | [`example_physio_lif.py`](../examples/example_physio_lif.py) | `PhysioLIFPopulation` в физиологических единицах: dynamic CFL, активная масса в `v_mean`, стационарная сверка с Brunel (2000) |
 
 ---
 
@@ -145,7 +150,7 @@ output = network(t_seq, inputs=inputs)
 | StaticSynapse | [`example_syn_static.py`](../examples/example_syn_static.py) | Синапс без внутренней динамики: g_syn пропорциональна входной частоте, мгновенный отклик |
 | Tsodyks-Markram | [`example_syn_tsodyks_markram.py`](../examples/example_syn_tsodyks_markram.py) | Кратковременная пластичность: фракции R/U, аккумулятор A, ток и проводимость |
 | Tsodyks-Markram (численно) | [`example_syn_tsodyks_markram_numeric.py`](../examples/example_syn_tsodyks_markram_numeric.py) | То же через интегратор (RK4) — синапсы интегрируются численно, аналогично популяциям |
-| NMDA | [`example_syn_nmda.py`](../examples/example_syn_nmda.py) | Двойная экспонента, магниевый блок от постсинаптического потенциала |
+| NMDA | [`example_syn_nmda.py`](../examples/example_syn_nmda.py) | Двойная экспонента и Mg-блок от постсинаптического потенциала; `shared_gsyn` и grid-каналы описаны в [synapses.md](synapses.md#nmdasynapse) |
 | Composite (AMPA + NMDA) | [`example_syn_composite.py`](../examples/example_syn_composite.py) | `CompositeSynapse`: быстрая AMPA-компонента + медленная NMDA, суммарный ток |
 | Синапс второго порядка | [`example_second_order_synapse.py`](../examples/example_second_order_synapse.py) | `SecondOrderSynapse`: фильтр второго порядка (двойная экспонента), состояния [g_s, dg_s] |
 | VonMises | [`example_von_mises.py`](../examples/example_von_mises.py), [`example_von_mises_with_synapse.py`](../examples/example_von_mises_with_synapse.py) | Тета-модулированный генератор и его связка с TM-синапсом (динамика R, U, A и ток на популяцию) |
@@ -207,6 +212,9 @@ pos_x, pos_y, vx, vy (см, см/мс)  ──→  extra_inputs [batch, T, 4]
 - `inputs` опционален (по умолчанию `None`). При `None` и нулевом `total_input_units` генераторы не используются.
 - `inputs` передаётся в `NetworkRNN.call()` как единый тензор, упакованный через `graph.pack_inputs()`.
 - Генераторы `SinusoidalGenerator`, `ConstantRateGenerator`, `VonMisesGenerator` игнорируют `extra_inputs`.
+- `PlaceFieldGenerator` и хелпер `peak_time_to_phases` экспортируются из
+  `neuraltide.inputs`; согласование фаз описано в
+  [inputs.md](inputs.md#конвенции-фазы).
 
 ---
 

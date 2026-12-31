@@ -33,8 +33,8 @@ NeuralTide — это библиотека для построения и сим
 │   Integrators   │    │   Constraints   │    │    Config      │
 │                 │    │                 │    │                 │
 │ Euler           │    │ MinMaxConstraint│   │ dtype          │
-│ Heun            │    │ NonNegConstraint│   │ registries     │
-│ RK4             │    │ UnitInterval   │    │                 │
+│ Heun            │    │ (границы min/max)│   │ registries     │
+│ RK4             │    │                 │    │                 │
 └─────────────────┘    └─────────────────┘    └─────────────────┘
 ```
 

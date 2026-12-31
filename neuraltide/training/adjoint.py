@@ -5,7 +5,8 @@ This module provides an alternative to BPTT for computing gradients,
 with reduced memory requirements for long sequences.
 
 Memory strategy (O(1) Python objects w.r.t. T):
-  - Forward pass: compiled tf.scan returns stacked [T, batch, ...] tensors
+  - Forward pass: compiled tf.while_loop + TensorArray returns stacked
+    [T, batch, ...] tensors
   - Backward pass: slices stacked tensors on-the-fly per step
   - No Python list-of-tuples for state trajectory; no pre-sliced target dicts
 

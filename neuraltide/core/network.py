@@ -456,7 +456,7 @@ def _step_fn(
     integration_mode: str = "split",
 ) -> tuple[StateList, StateList, TensorType]:
     """
-    Один шаг симуляции сети. Используется с tf.scan.
+    Один шаг симуляции сети. Вызывается из tf.while_loop с TensorArray.
 
     Args:
         states: (pop_states, syn_states, stability_error) - текущие состояния
@@ -626,7 +626,7 @@ class NetworkOutput(
 
 class NetworkRNN(tf.keras.layers.Layer):
     """
-    Симуляция сети на временно́й оси через tf.scan.
+    Симуляция сети на временно́й оси через tf.while_loop и TensorArray.
 
     Использует пошаговое интегрирование для каждого временного шага,
     что позволяет избежать проблем с variable scoping в Keras RNN.
@@ -1057,7 +1057,7 @@ class NetworkRNN(tf.keras.layers.Layer):
         батча исполняют один и тот же протокол (t_sequence/inputs одни
         на всех). InputPopulation внутри полного скана не поддержан.
 
-        Чанкинг длинных протоколов (chunk_length != None) — этап 4:
+        Чанкинг длинных протоколов (chunk_length != None):
         горизонт T разбивается на ceil(T/chunk_length) сегментов, каждый
         прогоняется ПЕРЕИСПОЛЬЗОВАНИЕМ того же self._scan_compiled на срезе
         [kL:(k+1)L] с начальным состоянием = carry (final_state предыдущего

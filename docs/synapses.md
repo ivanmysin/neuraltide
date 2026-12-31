@@ -30,13 +30,19 @@ pconn = [[1.0, 0.0], [0.0, 1.0]]
 
 ### Выход синапса
 
-Метод `forward()` возвращает словарь:
+Методы `forward()` и `compute_current()` возвращают словарь с батч-осью:
 ```python
 {
-    "I_syn": tf.Tensor[1, n_post],  # синаптический ток
-    "g_syn": tf.Tensor[1, n_post],  # синаптическая проводимость
+    "I_syn": tf.Tensor[B, n_post],  # синаптический ток
+    "g_syn": tf.Tensor[B, n_post],  # синаптическая проводимость
 }
 ```
+
+`NMDASynapse` дополнительно возвращает pre-block `g_nmda` и
+`I_nmda_mean == I_syn`; сеть суммирует эти каналы отдельно для
+`PhysioLIFPopulation(nmda_mode='grid')`. Поле `constraint` в примерах
+`parameter_spec` ниже — legacy-метаданные, а не импортируемые классы; см.
+[Ограничения](constraints.md#строки-constraint-в-parameter_spec).
 
 ### Единицы gsyn_max и e_r
 
@@ -133,13 +139,13 @@ state_size = []  # пустой список, нет состояния
     "gsyn_max": {
         "shape": (n_pre, n_post),
         "trainable": ...,
-        "constraint": "NonNegConstraint",
+        "constraint": ...,  # legacy-строка
         "units": "mS/cm^2",
     },
     "pconn": {
         "shape": (n_pre, n_post),
         "trainable": False,
-        "constraint": "UnitIntervalConstraint",
+        "constraint": ...,  # legacy-строка
         "units": "dimensionless",
     },
     "e_r": {
@@ -228,7 +234,7 @@ state_size = [
     "gsyn_max": {
         "shape": (n_pre, n_post),
         "trainable": ...,
-        "constraint": "NonNegConstraint",
+        "constraint": ...,  # legacy-строка
         "units": "mS/cm^2",
     },
     "tau1": {
@@ -246,7 +252,7 @@ state_size = [
     "pconn": {
         "shape": (n_pre, n_post),
         "trainable": False,
-        "constraint": "UnitIntervalConstraint",
+        "constraint": ...,  # legacy-строка
         "units": "dimensionless",
     },
     "e_r": {
@@ -298,6 +304,7 @@ NMDASynapse(
     n_post: int,
     dt: float,
     params: dict,
+    shared_gsyn: bool = False,
     **kwargs
 )
 ```
@@ -314,6 +321,14 @@ NMDASynapse(
 | `pconn_nmda` | matrix [n_pre, n_post] | Матрица соединений | безразмерный |
 | `e_r_nmda` | float/matrix | Потенциал реверса NMDA | ед. V_post (см. «Единицы gsyn_max и e_r») |
 | `v_ref` | float/matrix | Опорный потенциал для блока | ед. v_mean (см. «Единицы gsyn_max и e_r») |
+
+При `shared_gsyn=True` параметр `gsyn_max_nmda` обязан быть скаляром и
+хранится формы `(1, 1)` с broadcast на все пары; это удобно для единого
+population-wide NMDA-закона. Итоговый current-словарь содержит `I_syn`,
+`g_syn`, pre-block `g_nmda = Σ_pre(gsyn_max_nmda·gnmda)` и
+`I_nmda_mean = I_syn`. Использование этих каналов в FP-дрейфе описано в
+[PhysioLIFPopulation](populations.md#physiolifpopulation); готовый запуск —
+[`example_syn_nmda.py`](../examples/example_syn_nmda.py).
 
 **Пример**:
 ```python
@@ -350,7 +365,7 @@ state_size = [
     "gsyn_max_nmda": {
         "shape": (n_pre, n_post),
         "trainable": ...,
-        "constraint": "NonNegConstraint",
+        "constraint": ...,  # legacy-строка
         "units": "mS/cm^2",
     },
     "tau1_nmda": {
@@ -380,7 +395,7 @@ state_size = [
     "pconn_nmda": {
         "shape": (n_pre, n_post),
         "trainable": False,
-        "constraint": "UnitIntervalConstraint",
+        "constraint": ...,  # legacy-строка
         "units": "dimensionless",
     },
     "e_r_nmda": {
@@ -525,7 +540,7 @@ state_size = [
     "gsyn_max": {
         "shape": (n_pre, n_post),
         "trainable": ...,
-        "constraint": "NonNegConstraint",
+        "constraint": ...,  # legacy-строка
         "units": "mS/cm^2",
     },
     "tau_f": {
@@ -555,7 +570,7 @@ state_size = [
     "pconn": {
         "shape": (n_pre, n_post),
         "trainable": False,
-        "constraint": "UnitIntervalConstraint",
+        "constraint": ...,  # legacy-строка
         "units": "dimensionless",
     },
     "e_r": {

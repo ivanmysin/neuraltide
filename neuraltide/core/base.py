@@ -124,8 +124,9 @@ class PopulationModel(tf.keras.layers.Layer):
 
     Семантика n_units:
         n_units — число независимых популяций одного типа внутри одного объекта.
-        Например, IzhikevichMeanField(n_units=4) описывает 4 независимые
-        популяции нейронов Ижикевича с (потенциально) разными параметрами.
+        Например, IzhikevichMeanField с массивами параметров длины 4 описывает
+        4 независимые популяции с разными параметрами. Встроенные
+        IzhikevichMeanField/WilsonCowan выводят n_units из params.
         Все n_units популяций обрабатываются одной батчированной матричной
         операцией — один kernel launch на объект.
 
@@ -255,14 +256,16 @@ class PopulationModel(tf.keras.layers.Layer):
 
         Все внешние воздействия поступают через синапсы и содержатся
         в total_synaptic_input. Прямого аргумента external_input нет —
-        внешние входы подключаются через InputPopulation и синапсы.
+        внешние входы объявляются через NetworkGraph.declare_input(),
+        предвычисляются генераторами и передаются в NetworkRNN.call(inputs=...).
 
         Args:
             state: текущее состояние — список тензоров.
             total_synaptic_input: словарь агрегированных синаптических сигналов:
                 {
-                    'I_syn': tf.Tensor [1, n_units],  # суммарный синаптический ток
-                    'g_syn': tf.Tensor [1, n_units],  # суммарная проводимость
+                    'I_syn': tf.Tensor [B, n_units],  # суммарный синаптический ток
+                    'g_syn': tf.Tensor [B, n_units],  # суммарная проводимость
+                    'g_nmda' / 'I_nmda_mean': опциональные NMDA-каналы [B, n_units]
                 }
 
         Returns:
@@ -321,7 +324,7 @@ class PopulationModel(tf.keras.layers.Layer):
         Извлекает частоту разрядов из состояния популяции.
 
         Returns:
-            tf.Tensor, shape = [1, n_units], в единицах Гц (спайков/с).
+            tf.Tensor, shape = [B, n_units], в единицах Гц (спайков/с).
             Значения неотрицательны.
         """
         raise NotImplementedError
@@ -332,7 +335,7 @@ class PopulationModel(tf.keras.layers.Layer):
 
         Обязательный ключ: 'firing_rate'.
         Опциональные ключи (если модель поддерживает):
-            'v_mean'  — средний мембранный потенциал, shape [1, n_units].
+            'v_mean'  — средний мембранный потенциал, shape [B, n_units].
             'w_mean'  — среднее адаптационное переменное.
             'lfp_proxy' — прокси LFP.
 
@@ -355,16 +358,9 @@ class PopulationModel(tf.keras.layers.Layer):
         extra_inputs: TensorType | None = None,
     ) -> TensorType:
         """
-        Вычисляет выходной сигнал генератора для данной временной последовательности.
-
-        Args:
-            t: время в мс. shape = [batch, T].
-            extra_inputs: дополнительные входные данные (например, координаты).
-                          shape = [batch, T, n_extra_cols].
-                          Если None — генератор использует внутреннюю траекторию.
-
-        Returns:
-            tf.Tensor, shape = [batch, n_units].
+        Keras-интерфейс популяции. Пошаговая динамика NetworkRNN
+        определяется через derivatives()/get_firing_rate(), а не через
+        временной scan в этом методе.
         """
         raise NotImplementedError
 
@@ -589,8 +585,8 @@ class BaseInputGenerator(tf.keras.layers.Layer):
     """
     Базовый класс для генератора входных сигналов.
 
-    Генератор оборачивается в InputPopulation и подключается к
-    динамическим популяциям через полноценные синапсы (SynapseModel).
+    Генератор предвычисляет частоты для NetworkGraph.declare_input();
+    упакованные через pack_inputs() значения передаются в NetworkRNN.call().
 
     Семантика n_units:
         n_units — число независимых входных каналов одного типа.

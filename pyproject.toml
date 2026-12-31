@@ -1,6 +1,9 @@
 [project]
 name = "neuraltide"
 version = "0.1.0"
+readme = "README.md"
+license = { file = "LICENSE" }
+classifiers = ["License :: OSI Approved :: MIT License"]
 requires-python = ">=3.12"
 dependencies = [
     "tensorflow>=2.16",

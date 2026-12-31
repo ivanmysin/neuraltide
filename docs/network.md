@@ -256,10 +256,11 @@ inputs = graph.pack_inputs({"theta": gen(t_seq)})
 
 ### Концепция
 
-NetworkRNN использует `tf.while_loop` по TensorArrays для пошагового интегрирования сети. На каждом временном шаге:
-1. Вычисляются синаптические токи от всех проекций
-2. Обновляются состояния динамических популяций через интегратор
-3. Обновляются состояния синапсов
+NetworkRNN использует `tf.while_loop` и TensorArray для пошагового
+интегрирования сети. В split-режиме сначала обновляются синапсы, затем
+популяции получают токи по новым состояниям синапсов. В network-режиме
+интегратор получает согласованную правую часть всей сети по состояниям на
+начало шага.
 
 ### Конструктор
 
@@ -270,6 +271,7 @@ NetworkRNN(
     stability_penalty_weight: float = 0.0,
     *,
     integration_mode: str = "split",
+    jit_compile: bool = False,
     **kwargs
 )
 ```
@@ -280,6 +282,7 @@ NetworkRNN(
 | `integrator` | BaseIntegrator | Интегратор | — |
 | `stability_penalty_weight` | float | Вес штрафа за стабильность | 0.0 |
 | `integration_mode` | str | Режим интегрирования: `'split'` или `'network'` | `'split'` |
+| `jit_compile` | bool | XLA-компиляция скана через `tf.function(jit_compile=True)` | `False` |
 
 ### Режим интегрирования (integration_mode)
 
@@ -303,21 +306,32 @@ NetworkRNN(
 ### Вызов сети
 
 ```python
-output = network(t_sequence, inputs=None, initial_state=None)
+output = network(
+    t_sequence,
+    inputs=None,
+    initial_state=None,
+    training=None,
+    chunk_length=None,
+    chunk_grad="checkpointed",
+    return_rates=True,
+)
 ```
 
 **Аргументы**:
 - `t_sequence`: tf.Tensor shape `[batch, T, 1]` или `[batch, T]` — временная последовательность в мс
 - `inputs`: Optional tf.Tensor shape `[batch, T, total_input_units]` — предвычисленные частоты разрядов внешних входов, упакованные через `graph.pack_inputs()`. Если граф не содержит объявленных входов — `None`
-- `initial_state`: Optional[Tuple[pop_states, syn_states]] — начальное состояние. Если None, используется нулевое.
+- `initial_state`: Optional[Tuple[pop_states, syn_states]] — плоские списки тензоров состояния популяций и синапсов с общей батч-осью B. Если None, используется `get_initial_state(batch_size=B)` со значениями по умолчанию конкретных моделей (они не обязаны быть нулевыми).
+- `training`: игнорируется, сохранён для Keras-совместимости.
+- `chunk_length`: `None` — целый прогон; положительный int — сегментированный прогон с carry и памятью градиента O(chunk_length).
+- `chunk_grad`: `'checkpointed'` (точный BPTT) или `'truncated'` (stop_gradient между сегментами).
+- `return_rates`: при `False` возвращается пустой `firing_rates`, а `final_state` сохраняется (predict-only).
 
 **Возвращает**: `NetworkOutput`
 
 ### NetworkOutput
 
 ```python
-@dataclass
-class NetworkOutput:
+class NetworkOutput(NamedTuple):
     firing_rates: Dict[str, TensorType]  # {pop_name: [batch, T, n_units]}
     stability_loss: TensorType  # скаляр
     final_state: Tuple[
@@ -500,10 +514,10 @@ print(output.stability_loss)  # скаляр
 ## Внутренняя структура (_step_fn)
 
 Публичный `call` — eager-нормализация аргументов (ранги, `inputs=None`,
-`initial_state=None`, статическая проверка batch=1), далее прогон идёт
+`initial_state=None`, согласование батч-осей), далее прогон идёт
 через `self._scan_compiled` — `tf.function` с закреплённой
-`input_signature` (T динамическая ось, batch=1 зафиксирован статически;
-ядро строится в `_build()` и не ретрейсится при смене T). Функция
+`input_signature` (T и B динамические; ядро строится в `_build()` и не
+ретрейсится при смене T или B). Функция
 `_step_fn` выполняет один шаг симуляции и трассируется внутри этого
 графа (самостоятельных `@tf.function`-декораторов в модуле нет);
 опция `jit_compile=True` компилирует скан через XLA (см.

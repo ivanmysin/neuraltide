@@ -39,10 +39,13 @@ NeuralTide — Python-библиотека для дифференцируемо
 - **Популяции**: `IzhikevichMeanField` (mean-field квадратичного интегрирующего
   нейрона), `WilsonCowan` (rate-модель), `BrunelFokkerPlanck`
   (классическая модель A из Brunel, 2000, на сетке по мембранному
-  потенциалу), `FokkerPlanckPopulation` как расширяемая основа для своих
-  FP-моделей. Число юнитов выводится из параметров автоматически.
+  потенциалу), `PhysioLIFPopulation` (FP в физиологических единицах с
+  dynamic CFL и NMDA-режимами `mean`/`grid`), `FokkerPlanckPopulation`
+  как расширяемая основа для своих FP-моделей. Число юнитов выводится из
+  параметров автоматически.
 - **Синапсы**: `TsodyksMarkram` (короткопериодическая пластичность),
-  `NMDA` с Mg²⁺-блоком, `SecondOrderSynapse` (двойная экспонента),
+  `NMDA` с Mg²⁺-блоком, каналами `g_nmda`/`I_nmda_mean` и опцией
+  `shared_gsyn`, `SecondOrderSynapse` (двойная экспонента),
   `StaticSynapse`, `Composite` (составные проводимости, напр. AMPA+NMDA).
 - **Входные генераторы**: `SinusoidalGenerator`, `ConstantRateGenerator`,
   `VonMisesGenerator` (обучаемый R), `PlaceFieldGenerator` (клетки места,
@@ -76,7 +79,8 @@ NeuralTide — Python-библиотека для дифференцируемо
 - Continuation-стратегии: рост горизонта, укрупнение шага dt,
   teacher forcing с обязательным контрольным свободным прогоном.
 - `MultiExperimentProblem` — совместная калибровка по нескольким
-  экспериментам в одной GradientTape.
+  экспериментам; `vectorize=True` объединяет согласованные протоколы в один
+  батч-прогон (см. [ограничения и режимы](docs/optimization.md#ограничения)).
 - Мультиэкспериментные и робастные сценарии: балансировка компонент потерь
   (весовые стратегии, PCGrad/CAGrad), ограничения на прогнозы
   (augmented Lagrangian, epsilon-constraint), пакетная оценка кандидатов
@@ -226,6 +230,8 @@ print(f"Output shape: {output.firing_rates['exc'].shape}")
   тета-фильтрованной активности;
 - `example_06_brunel_fp.py` — `BrunelFokkerPlanck`: сходимость
   к стационару против аналитики;
+- `example_physio_lif.py` — `PhysioLIFPopulation` в физиологических
+  единицах, dynamic CFL и стационарная сверка;
 - `example_07_calibration.py` — постановка задачи калибровки
   (`CalibrationProblem`, преобразования параметров, проверка градиента);
 - `example_10_multiexperiment_x0.py` — совместная калибровка по нескольким
@@ -263,8 +269,10 @@ print(f"Output shape: {output.firing_rates['exc'].shape}")
 
 ## Ограничения
 
-- По умолчанию вычисления — в eager-режиме TensorFlow; опциональны
-  компилируемые режимы (`tf.function`, XLA) — см.
+- Скан `NetworkRNN` всегда исполняется через `tf.function`; XLA у сети и
+  Trainer включается отдельно через `jit_compile=True`. Optimization API
+  по умолчанию eager, его графовый путь включается через `compiled=True`,
+  а `jit_compile=True` требует `compiled=True` — см.
   [docs/optimization.md](docs/optimization.md#компилируемый-режим-tffunction).
 - Пакетные размеры (batch) больше 1 поддержаны в `NetworkRNN` (один
   батч-прогон == B индивидуальным с общим протоколом); разнопротокольные

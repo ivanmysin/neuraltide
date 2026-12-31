@@ -14,8 +14,9 @@ neuraltide.optimization — слой калибровки поверх моде�
 - problem: CalibrationProblem — единые операции simulate/evaluate/
   value_and_gradient/residual/validate; view-хелперы (time_slice,
   with_objective, with_inputs, with_initial_state) с общими счётчиками;
-  Experiment, MultiExperimentProblem (сумма потерь по экспериментам в
-  одной GradientTape), FrozenProblem (подпространство φ);
+  Experiment, MultiExperimentProblem (цикловой режим — сумма потерь;
+  vectorize=True — среднее по экспериментам одним батч-прогоном),
+  FrozenProblem (подпространство φ);
 - results: Evaluation, OptimizationResult и производные DTO результатов
   оптимизации (LocalOptimizerResult, StartResult, MultistartResult,
   RunCheckpoint, JacobianResult) с единой JSON-сериализацией;
@@ -61,8 +62,10 @@ neuraltide.optimization — слой калибровки поверх моде�
 diagnostics) импортированы eager-импортом; имена остальных модулей
 (local/sensitivities/shooting/strategies/schedules/identifiability/
 global_search/robust/constraints/uq/parallel) доступны лениво через
-PEP-562 __getattr__ по _LAZY_MAP. Все модули — eager-режим, batch=1
-(контракт NetworkRNN); публичный API — через __all__ ниже.
+PEP-562 __getattr__ по _LAZY_MAP. По умолчанию задачи работают в eager;
+compiled=True включает графовый путь, jit_compile=True требует compiled=True.
+NetworkRNN поддерживает batch B>1 (кроме задокументированных ограничений
+отдельных интеграторов и UQ). Публичный API — через __all__ ниже.
 """
 
 import importlib
