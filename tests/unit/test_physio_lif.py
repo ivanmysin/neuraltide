@@ -642,7 +642,8 @@ class TestPhysioLIFGridNMDA:
                 )
             ),
         )
-        assert int(n_sub) == expected
+        assert n_sub.shape == (1,)
+        assert int(n_sub[0]) == expected
 
     def test_grid_euler_substep_matches_manual_full_drift_upwind(self, physio_params):
         neuraltide.config.set_dtype(tf.float64)

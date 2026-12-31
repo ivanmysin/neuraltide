@@ -311,6 +311,29 @@ class TestBatchEquivalence:
             outs.append(net_i(t, inputs=inputs))
         _assert_batch_matches_individual(out_b, outs, RTOL64, ATOL64)
 
+    @pytest.mark.parametrize("integration_mode", ["split", "network"])
+    def test_physio_grid_nmda_strong_conductance_contrast_matches_individual(
+        self, integration_mode
+    ):
+        neuraltide.config.set_dtype(tf.float64)
+
+        def run(network, g_nmda):
+            batch = len(g_nmda)
+            pop0, syn0 = network.get_initial_state(batch_size=batch)
+            syn0[0] = tf.constant(
+                np.asarray(g_nmda, dtype=np.float64).reshape(batch, 1, 1) / 0.3
+            )
+            t = tf.zeros([batch, 1, 1], tf.float64)
+            inputs = tf.zeros([batch, 1, 1], tf.float64)
+            return network(t, inputs=inputs, initial_state=(pop0, syn0))
+
+        out_b = run(build_physio_grid(integration_mode), [0.0, 100.0])
+        outs = [
+            run(build_physio_grid(integration_mode), [g_nmda])
+            for g_nmda in (0.0, 100.0)
+        ]
+        _assert_batch_matches_individual(out_b, outs, RTOL64, ATOL64)
+
     def test_physio_batch_mass_and_active_v_mean_per_slot(self):
         neuraltide.config.set_dtype(tf.float64)
         pop = PhysioLIFPopulation(

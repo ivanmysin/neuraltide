@@ -141,7 +141,11 @@ class FokkerPlanckPopulation(PopulationModel):
         dtype: tf.DType,
         total_synaptic_input: dict[str, TensorType] | None = None,
     ) -> TensorType | None:
-        """Динамическое число субшагов; None сохраняет статический путь."""
+        """Динамическое число субшагов (скаляр или [B]); None — static path.
+
+        Векторный результат задаёт собственные n_sub/h каждого batch-слота;
+        общий while_loop заканчивает слоты маской без изменения P и nu_acc.
+        """
         return None
 
     def derivatives(
@@ -178,18 +182,22 @@ class FokkerPlanckPopulation(PopulationModel):
                 P_work = tf.maximum(P_work, 0.0)
                 nu_acc += nu_sub * h
         else:
-            n_sub = tf.maximum(tf.cast(n_sub_dynamic, tf.int32), 1)
-            h = dt / tf.cast(n_sub, dtype)
+            n_sub = tf.reshape(tf.maximum(tf.cast(n_sub_dynamic, tf.int32), 1), [-1])
+            h = (dt / tf.cast(n_sub, dtype))[:, tf.newaxis]
+            max_n_sub = tf.reduce_max(n_sub)
 
             def body(i, P_body, nu_body):
-                P_body, nu_sub = self._euler_substep(
+                active = (i < n_sub)[:, tf.newaxis]
+                P_next, nu_sub = self._euler_substep(
                     P_body, alpha, beta, D, nu_delayed, dV, h, total_synaptic_input
                 )
-                P_body = tf.maximum(P_body, 0.0)
-                return i + 1, P_body, nu_body + nu_sub * h
+                P_next = tf.maximum(P_next, 0.0)
+                P_body = tf.where(active, P_next, P_body)
+                nu_body += tf.where(active, nu_sub * h, tf.zeros_like(nu_body))
+                return i + 1, P_body, nu_body
 
             _, P_work, nu_acc = tf.while_loop(
-                lambda i, _P, _nu: i < n_sub,
+                lambda i, _P, _nu: i < max_n_sub,
                 body,
                 (tf.constant(0, dtype=tf.int32), P_work, nu_acc),
             )

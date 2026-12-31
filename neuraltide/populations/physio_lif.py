@@ -63,7 +63,8 @@ class PhysioLIFPopulation(FokkerPlanckPopulation):
 
     Дискретизация — конечно-объёмная схема базового класса; комбинированное
     CFL-субшагивание пересчитывается на каждом шаге по актуальным параметрам
-    и полному дрейфу. Задержка рефрактерности ν(t − τ_rp) хранится в
+    и полному дрейфу; n_sub и h вычисляются независимо для каждого batch-слота.
+    Задержка рефрактерности ν(t − τ_rp) хранится в
     кольцевом буфере из n_delay = τ_rp/dt шагов; поэтому производная
     буфера корректна для метода Эйлера (рекомендуется EulerIntegrator
     или HeunIntegrator).
@@ -233,7 +234,7 @@ class PhysioLIFPopulation(FokkerPlanckPopulation):
         dt = tf.constant(self.dt, dtype=dtype)
         v_face = 0.5 * (self._v_grid[:, 1:] + self._v_grid[:, :-1])
         drift = self._drift_at_faces(alpha, beta, total_synaptic_input, v_face, dtype)
-        max_drift = tf.reduce_max(tf.abs(drift))
+        max_drift = tf.reduce_max(tf.abs(drift), axis=-1)
         n_sub = tf.math.ceil(dt * (2.0 * D + max_drift * dV) / (0.9 * dV * dV))
         return tf.maximum(tf.cast(n_sub, tf.int32), 1)
 
