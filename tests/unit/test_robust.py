@@ -994,6 +994,25 @@ class TestBalancedTrain:
         for h in result.weight_history:
             assert h["w:early"] > 0.0 and h["w:late"] > 0.0
 
+    def test_memory_guard_warns_once_for_main_and_baseline(self, l0_factory):
+        problem = _many_component_problem(_build_f64(l0_factory), 1000, 5)
+        phi0 = np.asarray(problem.pack(), dtype=np.float64) + 0.05
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            balanced_train(
+                problem,
+                phi0,
+                FixedWeights(1.0),
+                optimizer="sgd",
+                max_steps=2,
+            )
+        memory_warnings = [
+            item
+            for item in caught
+            if "риск большого расхода памяти" in str(item.message)
+        ]
+        assert len(memory_warnings) == 1
+
     def test_baseline_recorded_in_notes_and_dict(self, l0_factory):
         problem = _two_component_problem(_build_f64(l0_factory))
         phi0 = np.asarray(problem.pack(), dtype=np.float64) + 0.1

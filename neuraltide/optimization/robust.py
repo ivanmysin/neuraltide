@@ -840,6 +840,8 @@ def _balanced_gradient_full(
     weights: Mapping[str, float] | Sequence[float] | np.ndarray,
     projector: Any = None,
     projector_kwargs: Mapping | None = None,
+    *,
+    warn_memory: bool = True,
 ) -> _GradientBreakdown:
     """
     Один прямой прогон: per-component losses и градиенты, взвешенный суммарный
@@ -892,7 +894,8 @@ def _balanced_gradient_full(
             initial_state=initial_state,
         )
         comps = components_fn(output, problem.network)
-    _maybe_warn_component_scan_memory(problem, len(comps))
+    if warn_memory:
+        _maybe_warn_component_scan_memory(problem, len(comps))
     if not comps:
         del tape
         raise TypeError(
@@ -1244,6 +1247,7 @@ def _loop(
     projector_kwargs: Mapping | None,
     strategy: WeightStrategy | None,
     history_path: PathLike | None,
+    warn_memory: bool = True,
 ) -> tuple[list[dict[str, Any]], np.ndarray, float, np.ndarray]:
     """
     Основной цикл: по шагу на итерацию — один balanced-gradient прогон,
@@ -1258,7 +1262,14 @@ def _loop(
     best_phi = np.asarray(phi_var, dtype=np.float64).reshape(-1)
     grad_norm = 0.0
     for step in range(int(max_steps)):
-        full = _balanced_gradient_full(problem, phi_var, w, projector, projector_kwargs)
+        full = _balanced_gradient_full(
+            problem,
+            phi_var,
+            w,
+            projector,
+            projector_kwargs,
+            warn_memory=warn_memory and step == 0,
+        )
         if full.weighted_total < best_loss:
             best_loss = full.weighted_total
             best_phi = phi_var.numpy().copy().reshape(-1)
@@ -1329,6 +1340,9 @@ def balanced_train(
         BalancedResult(base, weight_history, notes, baseline).
 
     Счётчики задачи пополняются каждым прогоном (основной + baseline).
+    Memory guard выдаётся не более одного раза на весь вызов — после получения
+    компонент на первом шаге основного прогона, до первого backward; baseline
+    и последующие шаги предупреждение не дублируют.
     """
     _require_bptt_problem(problem, projector)
     problem._require_objective()
@@ -1382,6 +1396,7 @@ def balanced_train(
         projector_kwargs,
         None,
         None,
+        warn_memory=False,
     )
     baseline = {
         "method": "FixedWeights(1.0)",

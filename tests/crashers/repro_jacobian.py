@@ -18,14 +18,14 @@
 Гипотеза краша: forward-JVP через ForwardAccumulator на длинном скане
 сети (в оригинале — 142 параметра, B=4, окно 1500-2500 мс).
 
-Эскалация выполняется БЕЗУСЛОВНО (даже когда small не воспроизвёл): её
-данные — рост RSS и отсутствие краша на большой конфигурации — нужны как
-baseline памяти/устойчивости для guard-порогов Task 4 (защитные лимиты
-residual_jacobian), а не только для подтверждения краша.
+По умолчанию выполняется только small stage. Эскалация стоимостью >1 часа
+запускается отдельным regression-тестом и только при явном
+NT_RUN_JACOBIAN_ESCALATION=1; её бюджет в harness — 10800 секунд (3 часа).
 
 Self-contained. Диагностика (RSS, время, размеры) — в stdout.
 """
 
+import os
 import platform
 import resource
 import time
@@ -152,12 +152,13 @@ def _run_jacobian(stage: str, problem: CalibrationProblem, max_params: int) -> N
 
 
 def main() -> None:
+    escalate = os.environ.get("NT_RUN_JACOBIAN_ESCALATION") == "1"
     print(
         f"[config] class=residual_jacobian | TF {tf.__version__}, Python "
         f"{platform.python_version()}, CPU | stage1: 1 pop + 1 syn "
-        f"(3 записи), B=1, T=50, max_params=4 | stage2 (эскалация): "
-        f"47 pop + 48 syn (142 записей), B=4, T=1000, max_params=200 | "
-        f"eager, float64",
+        f"(3 записи), B=1, T=50, max_params=4 | stage2 (эскалация, "
+        f"opt-in={escalate}): 47 pop + 48 syn (142 записи), B=4, T=1000, "
+        f"max_params=200 | eager, float64",
         flush=True,
     )
     neuraltide.config.set_dtype(tf.float64)  # до создания моделей
@@ -168,23 +169,23 @@ def main() -> None:
     small = _build(n_pops=1, batch=1, n_steps=50, obs_pops=(0,))
     _run_jacobian("stage1_small", small, max_params=4)
     print(
-        "[result] stage1 completed: segfault на small-конфиге НЕ "
-        "воспроизведён — эскалация",
+        "[result] stage1 completed: segfault на small-конфиге НЕ воспроизведён",
         flush=True,
     )
 
-    # --- Stage 2: эскалация к 142 параметрам, T=1000 ----------------------
-    big = _build(
-        n_pops=47,
-        batch=4,
-        n_steps=1000,
-        obs_pops=(0, 23, 46),
-    )
-    _run_jacobian("stage2_escalated", big, max_params=200)
+    if escalate:
+        # --- Stage 2: эскалация к 142 параметрам, T=1000 ------------------
+        big = _build(
+            n_pops=47,
+            batch=4,
+            n_steps=1000,
+            obs_pops=(0, 23, 46),
+        )
+        _run_jacobian("stage2_escalated", big, max_params=200)
 
     print(
-        f"[result] completed: returncode=0 NOT_REPRODUCED | wall="
-        f"{time.perf_counter() - t0:.1f} c",
+        f"[result] completed: returncode=0 NOT_REPRODUCED | "
+        f"escalation={escalate} | wall={time.perf_counter() - t0:.1f} c",
         flush=True,
     )
 
