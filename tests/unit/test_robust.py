@@ -43,6 +43,7 @@ import pytest
 import tensorflow as tf
 
 import neuraltide.config
+import neuraltide.optimization.robust as robust_module
 from neuraltide.core.network import NetworkOutput
 from neuraltide.inputs import ConstantRateGenerator
 from neuraltide.optimization import (
@@ -829,6 +830,26 @@ class TestBalancedGradient:
         assert len(record) == 1  # один раз на вызов
         assert set(losses) == set(weights)
         assert grad.shape == (problem.size,)
+
+    def test_memory_guard_warns_before_first_backward(self, l0_factory, monkeypatch):
+        problem = _many_component_problem(_build_f64(l0_factory), 1000, 5)
+        phi = np.asarray(problem.pack(), dtype=np.float64) + 0.05
+        weights = {f"obs{i}": 1.0 for i in range(5)}
+
+        def fail_first_backward(*args):
+            raise RuntimeError("first backward failed")
+
+        monkeypatch.setattr(robust_module, "_chain_gradient", fail_first_backward)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(RuntimeError, match="first backward failed"):
+                balanced_gradient(problem, phi, weights)
+        memory_warnings = [
+            item
+            for item in caught
+            if "риск большого расхода памяти" in str(item.message)
+        ]
+        assert len(memory_warnings) == 1
 
     def test_memory_guard_quiet_below_threshold(self, l0_factory):
         """Ниже порога по T (при n>=4) и по n (при T=1000) — тихо."""

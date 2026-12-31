@@ -255,6 +255,31 @@ def _build_multi_pair(l0_factory, with_exp_x0=True):
 
 
 class TestCompiledJit:
+    @pytest.mark.parametrize(
+        "problem_cls", [CalibrationProblem, MultiExperimentProblem]
+    )
+    def test_jit_requires_compiled(self, problem_cls, l0_factory):
+        network, space, t_seq, inputs, loss = l0_factory()
+        if problem_cls is CalibrationProblem:
+            protocol = t_seq
+            kwargs = {"inputs": inputs, "objective": loss}
+        else:
+            protocol = [
+                Experiment(
+                    name="train", t_sequence=t_seq, inputs=inputs, objective=loss
+                )
+            ]
+            kwargs = {}
+        with pytest.raises(ValueError, match=r"jit_compile=True.*compiled=True"):
+            problem_cls(
+                network,
+                space,
+                protocol,
+                compiled=False,
+                jit_compile=True,
+                **kwargs,
+            )
+
     def test_jit_flag_reaches_core_and_cache_key(self, l0_factory):
         """jit_compile=True доходит до ядра; кэш различает True/False."""
         net_t, space_t, t_seq, inputs, loss = l0_factory()

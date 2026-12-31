@@ -13,10 +13,9 @@ Crasher-харнесс: subprocess-прогоны четырёх self-contained 
                                 BroadcastGradientArgs, не segfault).
 
 Вердикты: REPRODUCED (returncode -11/139 — SIGSEGV), NOT_REPRODUCED (0),
-OTHER (иной ненулевой код/исключение), TIMEOUT. Сейчас тест диагностический:
-вердикт печатается и попадает в stdout отчёта pytest; после фикса класса
-его сценарий превращается в regression-пин (assert returncode not in
-(-11, 139)).
+OTHER (иной ненулевой код/исключение), TIMEOUT. Исправленные сценарии —
+regression-пины: любой вердикт, кроме NOT_REPRODUCED, проваливает тест;
+вердикт и хвост stdout сохраняются в диагностике pytest.
 
 Запуск:
     NT_RUN_CRASHERS=1 pytest tests/crashers -q -s    # весь харнесс
@@ -50,9 +49,6 @@ pytestmark = pytest.mark.skipif(
     os.environ.get("NT_RUN_CRASHERS") != "1",
     reason="crasher-сценарии: установите NT_RUN_CRASHERS=1",
 )
-
-# Вердикты, которые харнесс умеет фиксировать в леджере.
-_VERDICTS = ("REPRODUCED", "NOT_REPRODUCED", "OTHER", "TIMEOUT")
 
 
 def run_scenario(script: str, timeout_s: int = DEFAULT_TIMEOUT_S):
@@ -101,14 +97,24 @@ def _verdict(returncode) -> str:
 
 @pytest.mark.parametrize("script", SCENARIOS)
 def test_crash_scenario(script: str):
-    """Субпроцесс-прогон сценария с фиксацией вердикта (диагностика)."""
+    """Исправленный сценарий обязан завершиться успешно."""
     returncode, tail = run_scenario(script)
     verdict = _verdict(returncode)
     print(f"\n===== {script}: returncode={returncode} verdict={verdict} =====")
     print("--- stdout tail ---")
     print(tail)
     print("--- end tail ---")
-    # Диагностический прогон: вердикт фиксируется в отчёте, тест не падает
-    # ни при одном вердикте (после фикса класса добавить assert на
-    # returncode not in (-11, 139) для его сценария).
-    assert verdict in _VERDICTS
+    assert returncode == 0, (
+        f"{script}: returncode={returncode}, verdict={verdict}\n"
+        f"stdout tail ({TAIL_LINES} lines max):\n{tail}"
+    )
+
+
+@pytest.mark.parametrize("returncode", [-11, 139, 1, "TIMEOUT"])
+def test_crash_scenario_rejects_unsuccessful_returncode(monkeypatch, returncode):
+    def unsuccessful_run(script, timeout_s=DEFAULT_TIMEOUT_S):
+        return returncode, "diagnostic stdout tail"
+
+    monkeypatch.setattr(sys.modules[__name__], "run_scenario", unsuccessful_run)
+    with pytest.raises(AssertionError, match="diagnostic stdout tail"):
+        test_crash_scenario("repro_frozen.py")

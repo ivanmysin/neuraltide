@@ -892,6 +892,7 @@ def _balanced_gradient_full(
             initial_state=initial_state,
         )
         comps = components_fn(output, problem.network)
+    _maybe_warn_component_scan_memory(problem, len(comps))
     if not comps:
         del tape
         raise TypeError(
@@ -965,7 +966,6 @@ def balanced_gradient(
     _maybe_warn_component_scan_memory).
     """
     full = _balanced_gradient_full(problem, phi, weights, projector, projector_kwargs)
-    _maybe_warn_component_scan_memory(problem, len(full.names))
     return full.losses, full.weighted_grad
 
 
@@ -1259,10 +1259,6 @@ def _loop(
     grad_norm = 0.0
     for step in range(int(max_steps)):
         full = _balanced_gradient_full(problem, phi_var, w, projector, projector_kwargs)
-        if step == 0:
-            # Guard памяти — один раз на прогон, не на каждый шаг
-            # (stacklevel=4: warn -> helper -> _loop -> balanced_train -> user).
-            _maybe_warn_component_scan_memory(problem, len(names), stacklevel=4)
         if full.weighted_total < best_loss:
             best_loss = full.weighted_total
             best_phi = phi_var.numpy().copy().reshape(-1)

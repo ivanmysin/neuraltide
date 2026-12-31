@@ -405,6 +405,10 @@ class CalibrationProblem:
         chunk_grad: str = "checkpointed",
         jit_compile: bool = False,
     ):
+        if jit_compile and not compiled:
+            raise ValueError(
+                "CalibrationProblem: jit_compile=True требует compiled=True."
+            )
         if grad_mode not in _GRAD_MODES:
             raise ValueError(
                 f"CalibrationProblem: unknown grad_mode '{grad_mode}'. "
@@ -1134,6 +1138,10 @@ class MultiExperimentProblem:
         chunk_grad: str = "checkpointed",
         jit_compile: bool = False,
     ):
+        if jit_compile and not compiled:
+            raise ValueError(
+                "MultiExperimentProblem: jit_compile=True требует compiled=True."
+            )
         if grad_mode not in _GRAD_MODES:
             raise ValueError(
                 f"MultiExperimentProblem: unknown grad_mode '{grad_mode}'. "
