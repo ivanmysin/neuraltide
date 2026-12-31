@@ -379,6 +379,138 @@ class TestNMDAForward:
         )
 
 
+class TestNMDAChannels:
+    def test_compute_current_exposes_preblock_conductance_and_mean_current(self):
+        neuraltide.config.set_dtype(tf.float64)
+        params = _make_default_nmda_params(2, 2)
+        params["gsyn_max_nmda"] = np.array([[0.02, 0.03], [0.05, 0.07]])
+        syn = NMDASynapse(n_pre=2, n_post=2, dt=0.1, params=params)
+        g0 = np.array([[[0.2, 0.4], [0.6, 0.8]]])
+        state = [
+            tf.constant(g0, tf.float64),
+            tf.zeros([1, 2, 2], tf.float64),
+        ]
+        pre_rate = tf.constant([[100.0, 50.0]], tf.float64)
+
+        currents = syn.compute_current(
+            state, pre_rate, tf.constant([[-70.0, -30.0]], tf.float64)
+        )
+        expected_g = np.sum(params["gsyn_max_nmda"] * g0[0], axis=0)
+        np.testing.assert_allclose(
+            currents["g_nmda"].numpy(), expected_g[None], rtol=1e-12, atol=1e-12
+        )
+        np.testing.assert_allclose(
+            currents["I_nmda_mean"].numpy(), currents["I_syn"].numpy(), rtol=0, atol=0
+        )
+
+        other_v = syn.compute_current(
+            state, pre_rate, tf.constant([[-10.0, -90.0]], tf.float64)
+        )
+        np.testing.assert_allclose(
+            other_v["g_nmda"].numpy(), currents["g_nmda"].numpy(), rtol=0, atol=0
+        )
+        assert not np.array_equal(other_v["I_syn"].numpy(), currents["I_syn"].numpy())
+
+    def test_forward_channels_match_updated_state_and_keep_drive_without_dt(self):
+        neuraltide.config.set_dtype(tf.float64)
+        dt = 0.1
+        params = _make_default_nmda_params(1, 1)
+        params["gsyn_max_nmda"] = np.array([[0.02]])
+        params["pconn_nmda"] = np.array([[0.7]])
+        syn = NMDASynapse(n_pre=1, n_post=1, dt=dt, params=params)
+        state = [tf.zeros([1, 1, 1], tf.float64)] * 2
+        pre_rate = tf.constant([[120.0]], tf.float64)
+        post_v = tf.constant([[-60.0]], tf.float64)
+
+        currents, new_state = syn.forward(pre_rate, post_v, state, dt)
+        expected_d = dt * (0.7 * 120.0 / 1000.0) / (5.0 * 70.0)
+        expected_g = dt * expected_d
+        np.testing.assert_allclose(new_state[1].numpy(), expected_d, atol=1e-15)
+        np.testing.assert_allclose(new_state[0].numpy(), expected_g, atol=1e-15)
+        np.testing.assert_allclose(
+            currents["g_nmda"].numpy(), 0.02 * expected_g, atol=1e-15
+        )
+        np.testing.assert_allclose(
+            currents["I_nmda_mean"].numpy(), currents["I_syn"].numpy(), rtol=0, atol=0
+        )
+
+    def test_shared_gsyn_is_scalar_broadcast_with_manual_gradient(self):
+        neuraltide.config.set_dtype(tf.float64)
+        params = _make_default_nmda_params(2, 2)
+        params["gsyn_max_nmda"] = {"value": 0.03, "trainable": True, "min": 0.0}
+        syn = NMDASynapse(n_pre=2, n_post=2, dt=0.1, params=params, shared_gsyn=True)
+        assert syn.gsyn_max_nmda.shape == (1, 1)
+        g0 = np.array([[[0.2, 0.4], [0.6, 0.8]]])
+        state = [tf.constant(g0, tf.float64), tf.zeros([1, 2, 2], tf.float64)]
+        post_v = tf.constant([[-70.0, -30.0]], tf.float64)
+        with tf.GradientTape() as tape:
+            currents = syn.compute_current(state, tf.zeros([1, 2], tf.float64), post_v)
+            loss = tf.reduce_sum(currents["I_syn"])
+        grad = tape.gradient(loss, syn.gsyn_max_nmda)
+
+        np.testing.assert_allclose(
+            currents["g_nmda"].numpy(), [[0.03 * 0.8, 0.03 * 1.2]], atol=1e-12
+        )
+        mg = 1.0 / (1.0 + 0.2 * np.exp(-0.08 * post_v.numpy()[0]))
+        expected_grad = np.sum(g0[0] * mg[None, :] * (0.0 - post_v.numpy()[0]))
+        np.testing.assert_allclose(grad.numpy(), [[expected_grad]], atol=1e-12)
+
+    def test_composite_sums_only_nmda_channels(self):
+        neuraltide.config.set_dtype(tf.float64)
+        nmda = NMDASynapse(
+            n_pre=1,
+            n_post=1,
+            dt=0.1,
+            params=_make_default_nmda_params(1, 1),
+        )
+        static = StaticSynapse(
+            n_pre=1,
+            n_post=1,
+            dt=0.1,
+            params=_make_default_static_params(1, 1),
+        )
+        comp = CompositeSynapse(
+            n_pre=1, n_post=1, dt=0.1, components=[("nmda", nmda), ("static", static)]
+        )
+        state = [tf.constant([[[0.5]]], tf.float64), tf.zeros([1, 1, 1], tf.float64)]
+        pre_rate = tf.constant([[100.0]], tf.float64)
+        post_v = tf.constant([[-60.0]], tf.float64)
+        nmda_current = nmda.compute_current(state, pre_rate, post_v)
+        static_current = static.compute_current([], pre_rate, post_v)
+
+        currents = comp.compute_current(state, pre_rate, post_v)
+        np.testing.assert_allclose(
+            currents["g_nmda"].numpy(), nmda_current["g_nmda"].numpy(), atol=1e-12
+        )
+        np.testing.assert_allclose(
+            currents["I_nmda_mean"].numpy(),
+            nmda_current["I_nmda_mean"].numpy(),
+            atol=1e-12,
+        )
+        np.testing.assert_allclose(
+            currents["I_syn"].numpy(),
+            (nmda_current["I_syn"] + static_current["I_syn"]).numpy(),
+            atol=1e-12,
+        )
+
+        nmda_forward, _ = nmda.forward(pre_rate, post_v, state, 0.1)
+        static_forward, _ = static.forward(pre_rate, post_v, [], 0.1)
+        forward, _ = comp.forward(pre_rate, post_v, state, 0.1)
+        np.testing.assert_allclose(
+            forward["g_nmda"].numpy(), nmda_forward["g_nmda"].numpy(), atol=1e-12
+        )
+        np.testing.assert_allclose(
+            forward["I_nmda_mean"].numpy(),
+            nmda_forward["I_nmda_mean"].numpy(),
+            atol=1e-12,
+        )
+        np.testing.assert_allclose(
+            forward["I_syn"].numpy(),
+            (nmda_forward["I_syn"] + static_forward["I_syn"]).numpy(),
+            atol=1e-12,
+        )
+
+
 class TestSecondOrderForward:
     """Tests for SecondOrderSynapse forward() (semi-implicit Euler of the ODE)."""
 

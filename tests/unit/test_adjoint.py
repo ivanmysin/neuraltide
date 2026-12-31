@@ -6,11 +6,12 @@ import numpy as np
 import pytest
 import tensorflow as tf
 
+import neuraltide.config
 from neuraltide.core.network import NetworkGraph, NetworkRNN
-from neuraltide.inputs import VonMisesGenerator
-from neuraltide.integrators import RK4Integrator
-from neuraltide.populations import IzhikevichMeanField
-from neuraltide.synapses import TsodyksMarkramSynapse
+from neuraltide.inputs import ConstantRateGenerator, VonMisesGenerator
+from neuraltide.integrators import EulerIntegrator, RK4Integrator
+from neuraltide.populations import IzhikevichMeanField, PhysioLIFPopulation
+from neuraltide.synapses import NMDASynapse, TsodyksMarkramSynapse
 from neuraltide.training import CompositeLoss, MSELoss, StabilityPenalty
 
 
@@ -525,6 +526,100 @@ def test_compute_gradients_inputs_none():
         assert max_diff <= 1e-6 * scale, (
             f"{var.name}: adjoint vs BPTT max diff {max_diff:.3e} (scale {scale:.3e})"
         )
+
+
+def _make_physio_grid_network(integration_mode):
+    pop = PhysioLIFPopulation(
+        dt=0.5,
+        params={
+            "C_m": 1.0,
+            "g_L": 0.1,
+            "E_L": -60.0,
+            "V_th": -45.0,
+            "V_reset": -60.0,
+            "tau_rp": 2.0,
+            "I_inj": {"value": 1.0, "trainable": True, "min": -2.0, "max": 4.0},
+            "sigma_I": 0.6,
+        },
+        grid_size=40,
+        nmda_mode="grid",
+    )
+    syn = NMDASynapse(
+        n_pre=1,
+        n_post=1,
+        dt=0.5,
+        params={
+            "gsyn_max_nmda": {
+                "value": [[0.3]],
+                "trainable": True,
+                "min": 0.0,
+                "max": 5.0,
+            },
+            "tau1_nmda": 5.0,
+            "tau2_nmda": 70.0,
+            "Mgb": 1.0 / 3.57,
+            "av_nmda": 0.062,
+            "pconn_nmda": 1.0,
+            "e_r_nmda": 0.0,
+            "v_ref": 0.0,
+        },
+    )
+    graph = NetworkGraph(dt=0.5)
+    graph.declare_input("in", n_units=1)
+    graph.add_population("fp", pop)
+    graph.add_synapse("in->fp", syn, src="in", tgt="fp")
+    network = NetworkRNN(
+        graph, integrator=EulerIntegrator(), integration_mode=integration_mode
+    )
+    t = tf.constant((np.arange(6, dtype=np.float64) * 0.5)[None, :, None])
+    gen = ConstantRateGenerator(dt=0.5, params={"rate": 40.0})
+    inputs = graph.pack_inputs({"in": gen(t)})
+    return network, pop, syn, t, inputs
+
+
+class TestPhysioGridNMDAGradients:
+    @pytest.mark.parametrize("integration_mode", ["split", "network"])
+    @pytest.mark.parametrize("method", ["bptt", "adjoint"])
+    def test_gradients_match_finite_differences(self, integration_mode, method):
+        neuraltide.config.set_dtype(tf.float64)
+        network, pop, syn, t, inputs = _make_physio_grid_network(integration_mode)
+        target = {"fp": tf.fill([1, 6, 1], tf.constant(10.0, tf.float64))}
+        loss_fn = CompositeLoss([(1.0, MSELoss(target))])
+        variables = [pop.I_inj, syn.gsyn_max_nmda]
+
+        if method == "bptt":
+            with tf.GradientTape() as tape:
+                output = network(t, inputs=inputs)
+                loss = loss_fn(output, network)
+            gradients = tape.gradient(loss, variables)
+        else:
+            from neuraltide.training.adjoint import AdjointSolver
+
+            gradients_all, variables_all, _ = AdjointSolver(
+                network, network._integrator
+            ).compute_gradients(t, inputs, target, loss_fn)
+            gradients = [
+                gradients_all[next(i for i, v in enumerate(variables_all) if v is var)]
+                for var in variables
+            ]
+
+        for var, gradient in zip(variables, gradients):
+            assert gradient is not None
+            original = var.numpy().copy()
+            epsilon = 1e-4
+            var.assign(original + epsilon)
+            loss_plus = float(loss_fn(network(t, inputs=inputs), network))
+            var.assign(original - epsilon)
+            loss_minus = float(loss_fn(network(t, inputs=inputs), network))
+            var.assign(original)
+            finite_difference = (loss_plus - loss_minus) / (2.0 * epsilon)
+            np.testing.assert_allclose(
+                gradient.numpy(),
+                finite_difference,
+                rtol=3e-4,
+                atol=2e-5,
+                err_msg=f"{integration_mode}/{method}/{var.name}",
+            )
 
 
 class TestAdjointTrainStep:

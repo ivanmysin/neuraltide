@@ -35,7 +35,9 @@ class FokkerPlanckPopulation(PopulationModel):
 
     Контракт подкласса: реализовать _fp_coefficients() и
     get_initial_state() (валидный старт: self._gaussian_initial_state(center,
-    sigma)).
+    sigma)). По умолчанию дрейф на гранях affine (βV−α); подкласс может
+    переопределить _drift_at_faces() для полного нелинейного дрейфа — тот же
+    hook используется upwind-схемой и динамическим CFL.
 
     get_firing_rate() по умолчанию возвращает поток через правую границу
     сетки (пороговый потенциал).
@@ -120,12 +122,24 @@ class FokkerPlanckPopulation(PopulationModel):
         n_sub = max(1, int(np.ceil(dt / dt_sub)))
         return n_sub, dt / n_sub
 
+    def _drift_at_faces(
+        self,
+        alpha: TensorType,
+        beta: TensorType,
+        total_synaptic_input: dict[str, TensorType],
+        v_face: TensorType,
+        dtype: tf.DType,
+    ) -> TensorType:
+        """Скорость в конвенции ядра `βV−α = −a(V)` на гранях ячеек."""
+        return beta * v_face - alpha[:, tf.newaxis]
+
     def _dynamic_cfl_substeps(
         self,
         alpha: TensorType,
         beta: TensorType,
         D: TensorType,
         dtype: tf.DType,
+        total_synaptic_input: dict[str, TensorType] | None = None,
     ) -> TensorType | None:
         """Динамическое число субшагов; None сохраняет статический путь."""
         return None
@@ -141,7 +155,9 @@ class FokkerPlanckPopulation(PopulationModel):
 
         dV = tf.constant(self.dV, dtype=dtype)
         dt = tf.constant(self.dt, dtype=dtype)
-        n_sub_dynamic = self._dynamic_cfl_substeps(alpha, beta, D, dtype)
+        n_sub_dynamic = self._dynamic_cfl_substeps(
+            alpha, beta, D, dtype, total_synaptic_input=total_synaptic_input
+        )
 
         nu_delayed = nu_buf[:, 0:1]  # ν(t − τ_rp), 1/мс
 
@@ -157,7 +173,7 @@ class FokkerPlanckPopulation(PopulationModel):
             h = tf.constant(self._dt_sub, dtype=dtype)
             for _ in range(self._n_sub):
                 P_work, nu_sub = self._euler_substep(
-                    P_work, alpha, beta, D, nu_delayed, dV, h
+                    P_work, alpha, beta, D, nu_delayed, dV, h, total_synaptic_input
                 )
                 P_work = tf.maximum(P_work, 0.0)
                 nu_acc += nu_sub * h
@@ -167,7 +183,7 @@ class FokkerPlanckPopulation(PopulationModel):
 
             def body(i, P_body, nu_body):
                 P_body, nu_sub = self._euler_substep(
-                    P_body, alpha, beta, D, nu_delayed, dV, h
+                    P_body, alpha, beta, D, nu_delayed, dV, h, total_synaptic_input
                 )
                 P_body = tf.maximum(P_body, 0.0)
                 return i + 1, P_body, nu_body + nu_sub * h
@@ -193,6 +209,7 @@ class FokkerPlanckPopulation(PopulationModel):
         nu_delayed: TensorType,
         dV: TensorType,
         h: TensorType,
+        total_synaptic_input: dict[str, TensorType] | None = None,
     ):
         """Один явный субшаг консервативной конечно-объёмной схемы.
 
@@ -212,7 +229,7 @@ class FokkerPlanckPopulation(PopulationModel):
         dP_face = (P_b[:, 1:] - P_b[:, :-1]) / dV  # [B, M-1]
         v_face = 0.5 * (self._v_grid[:, 1:] + self._v_grid[:, :-1])  # [1, M-1]
         diff_flux = -D * dP_face
-        drift = beta * v_face - alpha[:, tf.newaxis]  # [B, M-1]
+        drift = self._drift_at_faces(alpha, beta, total_synaptic_input, v_face, P.dtype)
         upwind_P = tf.where(drift >= 0.0, P_b[:, 1:], P_b[:, :-1])
         adv_flux = -drift * upwind_P
         # На грани у порога адвекция отключена (P(θ) = 0)

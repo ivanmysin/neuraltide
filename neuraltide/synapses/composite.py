@@ -14,6 +14,9 @@ class CompositeSynapse(SynapseModel):
         I_syn_total = sum(I_syn_i for i in components)
         g_syn_total = sum(g_syn_i for i in components)
 
+    Каналы `g_nmda` и `I_nmda_mean` также суммируются; у компонент без этих
+    каналов их вклад нулевой.
+
     Args:
         components: список кортежей (name, SynapseModel) для каждой компоненты.
     """
@@ -51,6 +54,8 @@ class CompositeSynapse(SynapseModel):
         batch = tf.shape(pre_firing_rate)[0]
         total_I_syn = tf.zeros([batch, self.n_post], dtype=dtype)
         total_g_syn = tf.zeros([batch, self.n_post], dtype=dtype)
+        total_g_nmda = tf.zeros([batch, self.n_post], dtype=dtype)
+        total_I_nmda_mean = tf.zeros([batch, self.n_post], dtype=dtype)
 
         new_states = []
         state_idx = 0
@@ -66,9 +71,19 @@ class CompositeSynapse(SynapseModel):
 
             total_I_syn += current_dict["I_syn"]
             total_g_syn += current_dict["g_syn"]
+            total_g_nmda += current_dict.get("g_nmda", 0.0)
+            total_I_nmda_mean += current_dict.get("I_nmda_mean", 0.0)
             new_states.extend(new_syn_state)
 
-        return ({"I_syn": total_I_syn, "g_syn": total_g_syn}, new_states)
+        return (
+            {
+                "I_syn": total_I_syn,
+                "g_syn": total_g_syn,
+                "g_nmda": total_g_nmda,
+                "I_nmda_mean": total_I_nmda_mean,
+            },
+            new_states,
+        )
 
     def derivatives(
         self,
@@ -105,6 +120,8 @@ class CompositeSynapse(SynapseModel):
         batch = tf.shape(pre_firing_rate)[0]
         total_I_syn = tf.zeros([batch, self.n_post], dtype=dtype)
         total_g_syn = tf.zeros([batch, self.n_post], dtype=dtype)
+        total_g_nmda = tf.zeros([batch, self.n_post], dtype=dtype)
+        total_I_nmda_mean = tf.zeros([batch, self.n_post], dtype=dtype)
 
         state_idx = 0
 
@@ -116,8 +133,15 @@ class CompositeSynapse(SynapseModel):
             comp_current = syn.compute_current(syn_state, pre_firing_rate, post_voltage)
             total_I_syn += comp_current["I_syn"]
             total_g_syn += comp_current["g_syn"]
+            total_g_nmda += comp_current.get("g_nmda", 0.0)
+            total_I_nmda_mean += comp_current.get("I_nmda_mean", 0.0)
 
-        return {"I_syn": total_I_syn, "g_syn": total_g_syn}
+        return {
+            "I_syn": total_I_syn,
+            "g_syn": total_g_syn,
+            "g_nmda": total_g_nmda,
+            "I_nmda_mean": total_I_nmda_mean,
+        }
 
     @property
     def parameter_spec(self) -> dict[str, dict[str, any]]:

@@ -33,6 +33,7 @@ from neuraltide.optimization import (
 from neuraltide.populations import (
     BrunelFokkerPlanck,
     IzhikevichMeanField,
+    PhysioLIFPopulation,
     WilsonCowan,
 )
 from neuraltide.synapses import (
@@ -160,6 +161,44 @@ def build_brunel():
     return network
 
 
+def build_physio_grid(integration_mode="split"):
+    pop = PhysioLIFPopulation(
+        dt=DT,
+        params={
+            "C_m": 1.0,
+            "g_L": 0.1,
+            "E_L": -60.0,
+            "V_th": -45.0,
+            "V_reset": -60.0,
+            "tau_rp": 2.0,
+            "I_inj": 1.0,
+            "sigma_I": 0.6,
+        },
+        grid_size=50,
+        nmda_mode="grid",
+    )
+    syn = NMDASynapse(
+        n_pre=1,
+        n_post=1,
+        dt=DT,
+        params={
+            "gsyn_max_nmda": [[0.3]],
+            "tau1_nmda": 5.0,
+            "tau2_nmda": 70.0,
+            "Mgb": 1.0 / 3.57,
+            "av_nmda": 0.062,
+            "pconn_nmda": 1.0,
+            "e_r_nmda": 0.0,
+            "v_ref": 0.0,
+        },
+    )
+    graph = NetworkGraph(dt=DT)
+    graph.declare_input("in", n_units=1)
+    graph.add_population("fp", pop)
+    graph.add_synapse("in->fp", syn, src="in", tgt="fp")
+    return NetworkRNN(graph, EulerIntegrator(), integration_mode=integration_mode)
+
+
 def _assert_batch_matches_individual(out_b, outs, rtol, atol):
     """out_b: батч-выход [B, ...]; outs: список индивидуальных выходов."""
     assert len(outs) == int(out_b.firing_rates[next(iter(out_b.firing_rates))].shape[0])
@@ -246,6 +285,64 @@ class TestBatchEquivalence:
                     rtol=RTOL32,
                     atol=ATOL32,
                 )
+
+    @pytest.mark.parametrize("integration_mode", ["split", "network"])
+    def test_physio_grid_nmda_batch_matches_individual(self, integration_mode):
+        neuraltide.config.set_dtype(tf.float64)
+        t = _t_seq(8)
+        rates = [20.0, 80.0]
+        net_b = build_physio_grid(integration_mode)
+        inputs_b = tf.concat(
+            [
+                net_b._graph.pack_inputs(
+                    {"in": ConstantRateGenerator(dt=DT, params={"rate": r})(t)}
+                )
+                for r in rates
+            ],
+            axis=0,
+        )
+        out_b = net_b(_batch_t(t, 2), inputs=inputs_b)
+        outs = []
+        for rate in rates:
+            net_i = build_physio_grid(integration_mode)
+            inputs = net_i._graph.pack_inputs(
+                {"in": ConstantRateGenerator(dt=DT, params={"rate": rate})(t)}
+            )
+            outs.append(net_i(t, inputs=inputs))
+        _assert_batch_matches_individual(out_b, outs, RTOL64, ATOL64)
+
+    def test_physio_batch_mass_and_active_v_mean_per_slot(self):
+        neuraltide.config.set_dtype(tf.float64)
+        pop = PhysioLIFPopulation(
+            dt=DT,
+            params={
+                "C_m": 1.0,
+                "g_L": 0.1,
+                "E_L": -60.0,
+                "V_th": -45.0,
+                "V_reset": -60.0,
+                "tau_rp": 2.0,
+                "I_inj": 1.0,
+                "sigma_I": 0.6,
+            },
+            grid_size=50,
+        )
+        state = pop.get_initial_state(batch_size=2)
+        syn = {
+            "I_syn": tf.constant([[0.0], [2.0]], tf.float64),
+            "g_syn": tf.zeros([2, 1], tf.float64),
+        }
+        new_state, _ = EulerIntegrator().step(pop, state, syn)
+        P, p_r, _ = new_state
+        active_mass = tf.reduce_sum(P, axis=1) * pop.dV
+        mass = active_mass + p_r[:, 0]
+        np.testing.assert_allclose(mass.numpy(), [1.0, 1.0], atol=1e-10)
+
+        v_mean = pop.observables(new_state)["v_mean"]
+        expected = tf.reduce_sum(pop._v_grid * P, axis=1) * pop.dV / active_mass
+        assert v_mean.shape == (2, 1)
+        np.testing.assert_allclose(v_mean[:, 0].numpy(), expected.numpy(), atol=1e-12)
+        assert v_mean[0, 0] != v_mean[1, 0]
 
     def test_network_wide_rk4_batch_matches_individual(self):
         """integration_mode='network' (_JointNetworkRHS) батч-агностичен."""

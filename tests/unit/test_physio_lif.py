@@ -562,6 +562,285 @@ class TestPhysioLIFPopulation:
         assert np.all(np.isfinite(grads[0].numpy()))
 
 
+class TestPhysioLIFGridNMDA:
+    @staticmethod
+    def _params(physio_params, **overrides):
+        return {**physio_params, **overrides}
+
+    @staticmethod
+    def _nmda(name="nmda"):
+        return NMDASynapse(
+            n_pre=1,
+            n_post=1,
+            dt=0.5,
+            params={
+                "gsyn_max_nmda": [[0.3]],
+                "tau1_nmda": [[5.0]],
+                "tau2_nmda": [[70.0]],
+                "Mgb": [[1.0 / 3.57]],
+                "av_nmda": [[0.062]],
+                "pconn_nmda": [[1.0]],
+                "e_r_nmda": [[0.0]],
+                "v_ref": [[0.0]],
+            },
+            name=name,
+        )
+
+    def test_grid_mode_has_population_wide_gate_defaults(self, physio_params):
+        pop = PhysioLIFPopulation(
+            dt=0.5, params=physio_params, grid_size=50, nmda_mode="grid"
+        )
+        assert pop.nmda_mode == "grid"
+        assert pop.E_NMDA.numpy() == pytest.approx([0.0])
+        assert pop.Mg.numpy() == pytest.approx([1.0])
+        assert pop.gamma_Mg.numpy() == pytest.approx([0.062])
+        spec = pop.parameter_spec
+        assert spec["E_NMDA"]["units"] == "mV"
+        assert spec["Mg"]["units"] == "mM"
+        assert spec["gamma_Mg"]["units"] == "mV^-1"
+        with pytest.raises(ValueError, match="nmda_mode"):
+            PhysioLIFPopulation(
+                dt=0.5, params=physio_params, grid_size=50, nmda_mode="unknown"
+            )
+
+    def test_grid_face_drift_and_dynamic_cfl_match_manual_formula(self, physio_params):
+        neuraltide.config.set_dtype(tf.float64)
+        params = self._params(physio_params, C_m=2.0, g_L=0.2, I_inj=1.5)
+        pop = PhysioLIFPopulation(
+            dt=0.5,
+            params=params,
+            grid_size=7,
+            v_min=-80.0,
+            nmda_mode="grid",
+        )
+        syn = {
+            "I_syn": tf.constant([[1.2]], tf.float64),
+            "g_syn": tf.zeros([1, 1], tf.float64),
+            "g_nmda": tf.constant([[0.4]], tf.float64),
+            "I_nmda_mean": tf.constant([[0.7]], tf.float64),
+        }
+        alpha, beta, D = pop._fp_coefficients(syn, tf.float64)
+        np.testing.assert_allclose(alpha.numpy(), [(0.2 * -60.0 + 1.5 + 0.5) / 2.0])
+        v_face = 0.5 * (pop._v_grid[:, 1:] + pop._v_grid[:, :-1])
+        drift = pop._drift_at_faces(alpha, beta, syn, v_face, tf.float64)
+
+        v = v_face.numpy()[0]
+        block = 1.0 / (1.0 + (1.0 / 3.57) * np.exp(-0.062 * v))
+        a = (-0.2 * (v + 60.0) + 1.5 + 0.5 + 0.4 * block * (0.0 - v)) / 2.0
+        np.testing.assert_allclose(drift.numpy()[0], -a, rtol=1e-12, atol=1e-12)
+
+        n_sub = pop._dynamic_cfl_substeps(
+            alpha, beta, D, tf.float64, total_synaptic_input=syn
+        )
+        expected = max(
+            1,
+            int(
+                np.ceil(
+                    0.5
+                    * (2.0 * float(D) + np.max(np.abs(a)) * pop.dV)
+                    / (0.9 * pop.dV**2)
+                )
+            ),
+        )
+        assert int(n_sub) == expected
+
+    def test_grid_euler_substep_matches_manual_full_drift_upwind(self, physio_params):
+        neuraltide.config.set_dtype(tf.float64)
+        pop = PhysioLIFPopulation(
+            dt=0.5,
+            params=self._params(physio_params, sigma_I=0.0),
+            grid_size=6,
+            v_min=-80.0,
+            nmda_mode="grid",
+        )
+        P = tf.constant([[0.0, 0.2, 0.0, 0.5, 0.1, 0.0]], tf.float64)
+        syn = {
+            "I_syn": tf.constant([[0.9]], tf.float64),
+            "g_syn": tf.zeros([1, 1], tf.float64),
+            "g_nmda": tf.constant([[0.4]], tf.float64),
+            "I_nmda_mean": tf.constant([[0.4]], tf.float64),
+        }
+        alpha, beta, D = pop._fp_coefficients(syn, tf.float64)
+        h = tf.constant(1e-3, tf.float64)
+        P_new, nu = pop._euler_substep(
+            P,
+            alpha,
+            beta,
+            D,
+            tf.zeros([1, 1], tf.float64),
+            tf.constant(pop.dV, tf.float64),
+            h,
+            syn,
+        )
+
+        p = P.numpy()[0]
+        v_face = 0.5 * (pop._v_grid.numpy()[0, 1:] + pop._v_grid.numpy()[0, :-1])
+        block = 1.0 / (1.0 + (1.0 / 3.57) * np.exp(-0.062 * v_face))
+        a = -0.1 * (v_face + 60.0) + 1.0 + 0.5 + 0.4 * block * (0.0 - v_face)
+        drift = -a
+        upwind = np.where(drift >= 0.0, p[1:], p[:-1])
+        flux = -drift * upwind
+        flux[-1] = 0.0
+        expected = p.copy()
+        expected[0] -= 1e-3 * flux[0] / pop.dV
+        expected[1:-1] -= 1e-3 * np.diff(flux) / pop.dV
+        expected[-1] = 0.0
+        np.testing.assert_allclose(P_new.numpy()[0], expected, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(nu.numpy(), 0.0, atol=1e-15)
+
+    def test_grid_strong_nmda_uses_full_drift_cfl_and_conserves_mass(
+        self, physio_params
+    ):
+        neuraltide.config.set_dtype(tf.float64)
+        pop = PhysioLIFPopulation(
+            dt=0.5, params=physio_params, grid_size=80, nmda_mode="grid"
+        )
+        state = pop.get_initial_state()
+        syn = {
+            "I_syn": tf.zeros([1, 1], tf.float64),
+            "g_syn": tf.zeros([1, 1], tf.float64),
+            "g_nmda": tf.constant([[100.0]], tf.float64),
+            "I_nmda_mean": tf.zeros([1, 1], tf.float64),
+        }
+        new_state, _ = EulerIntegrator().step(pop, state, syn)
+        mass = float(tf.reduce_sum(new_state[0]) * pop.dV + new_state[1][0, 0])
+        assert np.all(np.isfinite(new_state[0].numpy()))
+        assert mass == pytest.approx(1.0, abs=1e-8)
+
+    def test_narrow_distribution_approaches_mean_and_wide_has_jensen_correction(
+        self, physio_params
+    ):
+        neuraltide.config.set_dtype(tf.float64)
+        mean = PhysioLIFPopulation(
+            dt=0.5, params=physio_params, grid_size=301, v_min=-80.0
+        )
+        grid = PhysioLIFPopulation(
+            dt=0.5,
+            params=physio_params,
+            grid_size=301,
+            v_min=-80.0,
+            nmda_mode="grid",
+        )
+        differences = []
+        for sigma in (1.0, 8.0):
+            v = grid._v_grid.numpy()[0]
+            p = np.exp(-0.5 * ((v + 60.0) / sigma) ** 2)
+            p[-1] = 0.0
+            p /= np.sum(p) * grid.dV
+            v_mean = np.sum(v * p) * grid.dV
+            block_mean = 1.0 / (1.0 + np.exp(-0.062 * v_mean) / 3.57)
+            i_nmda = 0.4 * block_mean * (0.0 - v_mean)
+            syn = {
+                "I_syn": tf.constant([[i_nmda]], tf.float64),
+                "g_syn": tf.zeros([1, 1], tf.float64),
+                "g_nmda": tf.constant([[0.4]], tf.float64),
+                "I_nmda_mean": tf.constant([[i_nmda]], tf.float64),
+            }
+            P = tf.constant(p[None], tf.float64)
+            args = (
+                tf.zeros([1, 1], tf.float64),
+                tf.constant(grid.dV, tf.float64),
+                tf.constant(1e-3, tf.float64),
+                syn,
+            )
+            alpha_m, beta_m, d_m = mean._fp_coefficients(syn, tf.float64)
+            alpha_g, beta_g, d_g = grid._fp_coefficients(syn, tf.float64)
+            p_mean, _ = mean._euler_substep(P, alpha_m, beta_m, d_m, *args)
+            p_grid, _ = grid._euler_substep(P, alpha_g, beta_g, d_g, *args)
+            differences.append(float(tf.reduce_max(tf.abs(p_mean - p_grid))))
+        assert differences[0] < 5e-5
+        assert differences[1] > 1e-4
+        assert differences[1] > 3.0 * differences[0]
+
+    @pytest.mark.parametrize("integration_mode", ["split", "network"])
+    def test_mixed_network_nmda_is_not_double_counted_and_slots_are_independent(
+        self, physio_params, integration_mode
+    ):
+        neuraltide.config.set_dtype(tf.float64)
+        mean = PhysioLIFPopulation(
+            dt=0.5, params=physio_params, grid_size=50, name="mean"
+        )
+        grid = PhysioLIFPopulation(
+            dt=0.5,
+            params=physio_params,
+            grid_size=50,
+            nmda_mode="grid",
+            name="grid",
+        )
+        nmda_mean = self._nmda("nmda_mean")
+        nmda_grid = self._nmda("nmda_grid")
+        static_mean = StaticSynapse(
+            n_pre=1,
+            n_post=1,
+            dt=0.5,
+            params={"gsyn_max": [[0.1]], "pconn": [[1.0]], "e_r": 0.0},
+            name="static_mean",
+        )
+        static_grid = StaticSynapse(
+            n_pre=1,
+            n_post=1,
+            dt=0.5,
+            params={"gsyn_max": [[0.1]], "pconn": [[1.0]], "e_r": 0.0},
+            name="static_grid",
+        )
+        graph = NetworkGraph(dt=0.5)
+        graph.declare_input("in", n_units=1)
+        graph.add_population("mean", mean)
+        graph.add_population("grid", grid)
+        graph.add_synapse("nmda_mean", nmda_mean, src="in", tgt="mean")
+        graph.add_synapse("static_mean", static_mean, src="in", tgt="mean")
+        graph.add_synapse("nmda_grid", nmda_grid, src="in", tgt="grid")
+        graph.add_synapse("static_grid", static_grid, src="in", tgt="grid")
+        network = NetworkRNN(
+            graph, integrator=EulerIntegrator(), integration_mode=integration_mode
+        )
+        t = tf.zeros([2, 1, 1], tf.float64)
+        inputs = tf.constant([[[20.0]], [[80.0]]], tf.float64)
+        pop0, syn0 = network.get_initial_state(batch_size=2)
+        syn0[0] = tf.fill([2, 1, 1], tf.constant(0.2, tf.float64))
+        syn0[2] = tf.fill([2, 1, 1], tf.constant(0.2, tf.float64))
+        output = network(t, inputs=inputs, initial_state=(pop0, syn0))
+
+        for index, (pop, nmda, static) in enumerate(
+            (
+                (mean, nmda_mean, static_mean),
+                (grid, nmda_grid, static_grid),
+            )
+        ):
+            state0 = pop0[3 * index : 3 * index + 3]
+            post_v = pop.observables(state0)["v_mean"]
+            syn_state = nmda.get_initial_state(batch_size=2)
+            syn_state[0] = tf.fill([2, 1, 1], tf.constant(0.2, tf.float64))
+            if integration_mode == "split":
+                derivs = nmda.derivatives(syn_state, inputs[:, 0], post_v)
+                syn_state = [s + 0.5 * ds for s, ds in zip(syn_state, derivs)]
+            nc = nmda.compute_current(syn_state, inputs[:, 0], post_v)
+            sc = static.compute_current([], inputs[:, 0], post_v)
+            if pop is mean:
+                expected_input = {
+                    "I_syn": nc["I_syn"] + sc["I_syn"],
+                    "g_syn": nc["g_syn"] + sc["g_syn"],
+                }
+            else:
+                expected_input = {
+                    "I_syn": sc["I_syn"],
+                    "g_syn": nc["g_syn"] + sc["g_syn"],
+                    "g_nmda": nc["g_nmda"],
+                    "I_nmda_mean": tf.zeros_like(nc["I_nmda_mean"]),
+                }
+            expected, _ = EulerIntegrator().step(pop, state0, expected_input)
+            for got, want in zip(
+                output.final_state[0][3 * index : 3 * index + 3], expected
+            ):
+                np.testing.assert_allclose(
+                    got.numpy(), want.numpy(), rtol=1e-10, atol=1e-11
+                )
+            assert not np.array_equal(
+                output.final_state[0][3 * index].numpy()[0],
+                output.final_state[0][3 * index].numpy()[1],
+            )
+
+
 class TestPhysioLIFCrossFrame:
     """Cross-frame equivalence с BrunelFokkerPlanck (Review Focus 2 плана
     context/fp_physio_plan.md): physio-подбор под брунелевский фрейм даёт
@@ -660,7 +939,9 @@ class TestPhysioLIFCrossFrame:
         """
         brunel, physio = self._make_pair()
         monkeypatch.setattr(
-            physio, "_dynamic_cfl_substeps", lambda alpha, beta, D, dtype: None
+            physio,
+            "_dynamic_cfl_substeps",
+            lambda alpha, beta, D, dtype, total_synaptic_input=None: None,
         )
         physio._n_sub = brunel._n_sub
         physio._dt_sub = brunel._dt_sub

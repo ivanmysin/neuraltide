@@ -39,9 +39,10 @@ from neuraltide.optimization import (
 from neuraltide.populations import (
     BrunelFokkerPlanck,
     IzhikevichMeanField,
+    PhysioLIFPopulation,
     WilsonCowan,
 )
-from neuraltide.synapses import StaticSynapse, TsodyksMarkramSynapse
+from neuraltide.synapses import NMDASynapse, StaticSynapse, TsodyksMarkramSynapse
 from neuraltide.training import CompositeLoss, MSELoss, Trainer
 from neuraltide.training.readouts import BandpassReadout
 
@@ -196,6 +197,55 @@ def _build_brunel() -> NetworkRNN:
     with pytest.warns(UserWarning, match="has no incoming synapses"):
         network = NetworkRNN(graph, EulerIntegrator())
     return network
+
+
+def _build_physio_grid():
+    pop = PhysioLIFPopulation(
+        dt=DT,
+        params={
+            "C_m": 1.0,
+            "g_L": 0.1,
+            "E_L": -60.0,
+            "V_th": -45.0,
+            "V_reset": -60.0,
+            "tau_rp": 2.0,
+            "I_inj": {"value": 1.0, "trainable": True, "min": -2.0, "max": 4.0},
+            "sigma_I": 0.6,
+        },
+        grid_size=40,
+        nmda_mode="grid",
+    )
+    syn = NMDASynapse(
+        n_pre=1,
+        n_post=1,
+        dt=DT,
+        params={
+            "gsyn_max_nmda": {
+                "value": [[0.3]],
+                "trainable": True,
+                "min": 0.0,
+                "max": 5.0,
+            },
+            "tau1_nmda": 5.0,
+            "tau2_nmda": 70.0,
+            "Mgb": 1.0 / 3.57,
+            "av_nmda": 0.062,
+            "pconn_nmda": 1.0,
+            "e_r_nmda": 0.0,
+            "v_ref": 0.0,
+        },
+    )
+    graph = NetworkGraph(dt=DT)
+    graph.declare_input("in", n_units=1)
+    graph.add_population("fp", pop)
+    graph.add_synapse("in->fp", syn, src="in", tgt="fp")
+    return NetworkRNN(graph, EulerIntegrator())
+
+
+def _physio_grid_data(network, T=6):
+    t = _t_seq(T)
+    gen = ConstantRateGenerator(dt=DT, params={"rate": 40.0})
+    return t, network._graph.pack_inputs({"in": gen(t)})
 
 
 def _assert_graph_matches_eager(ref, out, rtol: float, atol: float):
@@ -408,6 +458,60 @@ class TestGraphEagerEquivalence:
         ref = _eager_reference(network, t_seq, inputs)
         out = network(t_seq, inputs=inputs)
         _assert_graph_matches_eager(ref, out, rtol=RTOL64, atol=ATOL64)
+
+
+class TestPhysioGridNMDACompiled:
+    def test_compiled_problem_matches_eager_value_and_gradient(self):
+        neuraltide.config.set_dtype(tf.float64)
+        network = _build_physio_grid()
+        t, inputs = _physio_grid_data(network)
+        target = network(t, inputs=inputs).firing_rates["fp"] + 0.5
+        objective = ResidualLoss(
+            [ObservationSpec(name="obs", population="fp", target=target, sigma=2.0)]
+        )
+        space = ParameterSpace.from_network(network)
+        eager = CalibrationProblem(
+            network, space, t, inputs=inputs, objective=objective, compiled=False
+        )
+        compiled = CalibrationProblem(
+            network, space, t, inputs=inputs, objective=objective, compiled=True
+        )
+        phi = eager.pack()
+        ev_e, grad_e = eager.value_and_gradient(phi)
+        ev_c, grad_c = compiled.value_and_gradient(phi)
+        assert ev_c.loss == pytest.approx(ev_e.loss, rel=RTOL64, abs=ATOL64)
+        np.testing.assert_allclose(
+            grad_c.numpy(), grad_e.numpy(), rtol=RTOL64, atol=ATOL64
+        )
+        assert float(tf.reduce_max(tf.abs(grad_e))) > 1e-8
+
+    def test_chunked_forward_and_gradient_match_whole(self):
+        neuraltide.config.set_dtype(tf.float64)
+        network = _build_physio_grid()
+        t, inputs = _physio_grid_data(network)
+        variables = network.trainable_variables
+
+        with tf.GradientTape() as tape:
+            whole = network(t, inputs=inputs)
+            loss_whole = tf.reduce_sum(whole.firing_rates["fp"] ** 2)
+        grad_whole = tape.gradient(loss_whole, variables)
+        with tf.GradientTape() as tape:
+            chunked = network(t, inputs=inputs, chunk_length=3)
+            loss_chunked = tf.reduce_sum(chunked.firing_rates["fp"] ** 2)
+        grad_chunked = tape.gradient(loss_chunked, variables)
+
+        np.testing.assert_allclose(
+            chunked.firing_rates["fp"].numpy(),
+            whole.firing_rates["fp"].numpy(),
+            rtol=RTOL64,
+            atol=ATOL64,
+        )
+        assert float(loss_chunked) == pytest.approx(float(loss_whole), rel=RTOL64)
+        for got, want in zip(grad_chunked, grad_whole):
+            np.testing.assert_allclose(
+                got.numpy(), want.numpy(), rtol=RTOL64, atol=ATOL64
+            )
+        assert float(tf.reduce_max(tf.abs(grad_whole[0]))) > 1e-8
 
 
 class TestJitCompile:

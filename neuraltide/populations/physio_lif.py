@@ -43,15 +43,27 @@ class PhysioLIFPopulation(FokkerPlanckPopulation):
     σ_V = √(D·τ_m) = sigma_I/√(2·g_L·C_m) — стационарная дисперсия
     OU-процесса (не √(2·D·τ_m), ловушка №3 troubleshooting).
 
-    Связь с сетью — current-only (фаза 1): в дрейф входит только ток
-    I_syn (uA/cm²); суммарная проводимость g_syn НЕ входит в коэффициенты
-    (β = g_L/C_m фиксирована параметрами мембраны) — из пар «гsyn/е_r»
-    популяция потребляет только синаптический ток; используйте
-    синаптические модели, выдающие ток в абсолютных единицах.
+    Связь с сетью в режиме `nmda_mode="mean"` (по умолчанию) — current-only:
+    в дрейф входит полный ток I_syn (uA/cm²), а g_syn не входит; NMDA Mg-блок
+    линеаризован синапсом в `v_mean`, как и раньше.
+
+    Режим `nmda_mode="grid"` применяет Mg-блок на каждой грани сетки:
+
+        a(V) = (−g_L·(V−E_L) + I_inj + I_other
+                + g_nmda·B(V)·(E_NMDA−V)) / C_m,
+        B(V) = 1 / (1 + (Mg/3.57)·exp(−gamma_Mg·V)),
+        I_other = I_syn − I_nmda_mean.
+
+    Так NMDA-ток учитывается ровно один раз: средний NMDA-ток вычитается из
+    affine-части, а распределённый pre-block канал g_nmda добавляется в полный
+    дрейф и в его CFL-ограничение. Остальные токи и g_syn сохраняют прежнюю
+    семантику. Это population-wide NMDA-закон: входящие NMDA-проекции должны
+    использовать эквивалентные `Mgb=Mg/3.57`, `av_nmda=gamma_Mg`, `v_ref=0`,
+    `e_r_nmda=E_NMDA`; при разных законах используйте mean-режим.
 
     Дискретизация — конечно-объёмная схема базового класса; комбинированное
     CFL-субшагивание пересчитывается на каждом шаге по актуальным параметрам
-    и I_syn. Задержка рефрактерности ν(t − τ_rp) хранится в
+    и полному дрейфу. Задержка рефрактерности ν(t − τ_rp) хранится в
     кольцевом буфере из n_delay = τ_rp/dt шагов; поэтому производная
     буфера корректна для метода Эйлера (рекомендуется EulerIntegrator
     или HeunIntegrator).
@@ -64,7 +76,14 @@ class PhysioLIFPopulation(FokkerPlanckPopulation):
         V_reset:   потенциал сброса (мВ);
         tau_rp:    рефрактерный период (мс);
         I_inj:     постоянный инжектируемый ток (uA/cm²);
-        sigma_I:   стандартное отклонение шумового тока (uA/cm^2).
+        sigma_I:   стандартное отклонение шумового тока (uA/cm^2);
+        E_NMDA:    reversal NMDA (мВ), grid-only, по умолчанию 0;
+        Mg:        концентрация Mg (мМ), grid-only, по умолчанию 1;
+        gamma_Mg:  наклон Mg-блока (1/мВ), grid-only, по умолчанию 0.062.
+
+    Args:
+        nmda_mode: "mean" — прежний ток по `v_mean`; "grid" — распределённый
+            Mg-блок по напряжению сетки.
 
     Пример:
         pop = PhysioLIFPopulation(
@@ -91,9 +110,16 @@ class PhysioLIFPopulation(FokkerPlanckPopulation):
         grid_size: int = 300,
         v_min: float | None = None,
         name: str = "physio_lif",
+        nmda_mode: str = "mean",
         **kwargs,
     ):
-        self._params = params
+        if nmda_mode not in ("mean", "grid"):
+            raise ValueError("PhysioLIFPopulation: nmda_mode must be 'mean' or 'grid'.")
+        self.nmda_mode = nmda_mode
+        self._params = dict(params)
+        if nmda_mode == "grid":
+            for key, value in (("E_NMDA", 0.0), ("Mg", 1.0), ("gamma_Mg", 0.062)):
+                self._params.setdefault(key, value)
         self._validate_params(params)
 
         # Порог задаётся параметром, поэтому сетка строится до super().__init__
@@ -135,6 +161,10 @@ class PhysioLIFPopulation(FokkerPlanckPopulation):
         self.tau_rp = self._make_param(self._params, "tau_rp")
         self.I_inj = self._make_param(self._params, "I_inj")
         self.sigma_I = self._make_param(self._params, "sigma_I")
+        if nmda_mode == "grid":
+            self.E_NMDA = self._make_param(self._params, "E_NMDA")
+            self.Mg = self._make_param(self._params, "Mg")
+            self.gamma_Mg = self._make_param(self._params, "gamma_Mg")
 
         # Индекс узла сетки, ближайшего к v_reset
         reset_v = self._param_value(self._params, "V_reset")
@@ -197,11 +227,12 @@ class PhysioLIFPopulation(FokkerPlanckPopulation):
         beta: TensorType,
         D: TensorType,
         dtype: tf.DType,
+        total_synaptic_input: dict[str, TensorType] | None = None,
     ) -> TensorType:
         dV = tf.constant(self.dV, dtype=dtype)
         dt = tf.constant(self.dt, dtype=dtype)
         v_face = 0.5 * (self._v_grid[:, 1:] + self._v_grid[:, :-1])
-        drift = beta * v_face - alpha[:, tf.newaxis]
+        drift = self._drift_at_faces(alpha, beta, total_synaptic_input, v_face, dtype)
         max_drift = tf.reduce_max(tf.abs(drift))
         n_sub = tf.math.ceil(dt * (2.0 * D + max_drift * dV) / (0.9 * dV * dV))
         return tf.maximum(tf.cast(n_sub, tf.int32), 1)
@@ -211,18 +242,45 @@ class PhysioLIFPopulation(FokkerPlanckPopulation):
         total_synaptic_input: dict[str, TensorType],
         dtype: tf.DType,
     ) -> tuple[TensorType, TensorType, TensorType]:
-        """α = (g_L·E_L + I_inj + I_syn)/C_m [B], β = g_L/C_m,
-        D = sigma_I²/(2·C_m²). g_syn не входит (current-only, фаза 1)."""
+        """α = (g_L·E_L + I_inj + I_eff)/C_m [B], β = g_L/C_m,
+        D = sigma_I²/(2·C_m²). В mean I_eff=I_syn; в grid из него вычтен
+        I_nmda_mean. g_syn не входит в коэффициенты."""
         c_m = tf.cast(self.C_m[0], dtype)
         g_l = tf.cast(self.g_L[0], dtype)
         e_l = tf.cast(self.E_L[0], dtype)
         i_inj = tf.cast(self.I_inj[0], dtype)
         # Синаптический ток per-batch: [B, 1] -> [B], uA/cm²
         i_syn = tf.cast(total_synaptic_input["I_syn"][:, 0], dtype)
+        if self.nmda_mode == "grid":
+            i_nmda_mean = total_synaptic_input.get("I_nmda_mean")
+            if i_nmda_mean is not None:
+                i_syn = i_syn - tf.cast(i_nmda_mean[:, 0], dtype)
         alpha = (g_l * e_l + i_inj + i_syn) / c_m
         beta = g_l / c_m
         D = self._diffusion(dtype)
         return alpha, beta, D
+
+    def _drift_at_faces(
+        self,
+        alpha: TensorType,
+        beta: TensorType,
+        total_synaptic_input: dict[str, TensorType],
+        v_face: TensorType,
+        dtype: tf.DType,
+    ) -> TensorType:
+        drift = super()._drift_at_faces(
+            alpha, beta, total_synaptic_input, v_face, dtype
+        )
+        if self.nmda_mode == "mean":
+            return drift
+        total_synaptic_input = total_synaptic_input or {}
+        g_nmda = tf.cast(total_synaptic_input.get("g_nmda", 0.0), dtype)
+        mg = tf.cast(self.Mg[0], dtype)
+        gamma = tf.cast(self.gamma_Mg[0], dtype)
+        e_nmda = tf.cast(self.E_NMDA[0], dtype)
+        c_m = tf.cast(self.C_m[0], dtype)
+        block = 1.0 / (1.0 + (mg / 3.57) * tf.exp(-gamma * v_face))
+        return drift + g_nmda * block * (v_face - e_nmda) / c_m
 
     def get_initial_state(self, batch_size: int = 1) -> StateList:
         dtype = neuraltide.config.get_dtype()
@@ -268,7 +326,7 @@ class PhysioLIFPopulation(FokkerPlanckPopulation):
 
     @property
     def parameter_spec(self) -> dict[str, dict[str, any]]:
-        return {
+        spec = {
             "C_m": {
                 "shape": (1,),
                 "trainable": self.C_m.trainable,
@@ -318,6 +376,30 @@ class PhysioLIFPopulation(FokkerPlanckPopulation):
                 "units": "uA/cm^2",
             },
         }
+        if self.nmda_mode == "grid":
+            spec.update(
+                {
+                    "E_NMDA": {
+                        "shape": (1,),
+                        "trainable": self.E_NMDA.trainable,
+                        "constraint": self._constraint_name(self.E_NMDA),
+                        "units": "mV",
+                    },
+                    "Mg": {
+                        "shape": (1,),
+                        "trainable": self.Mg.trainable,
+                        "constraint": self._constraint_name(self.Mg),
+                        "units": "mM",
+                    },
+                    "gamma_Mg": {
+                        "shape": (1,),
+                        "trainable": self.gamma_Mg.trainable,
+                        "constraint": self._constraint_name(self.gamma_Mg),
+                        "units": "mV^-1",
+                    },
+                }
+            )
+        return spec
 
     def _constraint_name(self, var: tf.Variable) -> str:
         if var.constraint is not None:
