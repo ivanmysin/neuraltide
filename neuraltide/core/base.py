@@ -124,8 +124,9 @@ class PopulationModel(tf.keras.layers.Layer):
 
     Семантика n_units:
         n_units — число независимых популяций одного типа внутри одного объекта.
-        Например, IzhikevichMeanField(n_units=4) описывает 4 независимые
-        популяции нейронов Ижикевича с (потенциально) разными параметрами.
+        Например, IzhikevichMeanField с массивами параметров длины 4 описывает
+        4 независимые популяции с разными параметрами. Встроенные
+        IzhikevichMeanField/WilsonCowan выводят n_units из params.
         Все n_units популяций обрабатываются одной батчированной матричной
         операцией — один kernel launch на объект.
 
@@ -255,14 +256,16 @@ class PopulationModel(tf.keras.layers.Layer):
 
         Все внешние воздействия поступают через синапсы и содержатся
         в total_synaptic_input. Прямого аргумента external_input нет —
-        внешние входы подключаются через InputPopulation и синапсы.
+        внешние входы объявляются через NetworkGraph.declare_input(),
+        предвычисляются генераторами и передаются в NetworkRNN.call(inputs=...).
 
         Args:
             state: текущее состояние — список тензоров.
             total_synaptic_input: словарь агрегированных синаптических сигналов:
                 {
-                    'I_syn': tf.Tensor [1, n_units],  # суммарный синаптический ток
-                    'g_syn': tf.Tensor [1, n_units],  # суммарная проводимость
+                    'I_syn': tf.Tensor [B, n_units],  # суммарный синаптический ток
+                    'g_syn': tf.Tensor [B, n_units],  # суммарная проводимость
+                    'g_nmda' / 'I_nmda_mean': опциональные NMDA-каналы [B, n_units]
                 }
 
         Returns:
@@ -321,7 +324,7 @@ class PopulationModel(tf.keras.layers.Layer):
         Извлекает частоту разрядов из состояния популяции.
 
         Returns:
-            tf.Tensor, shape = [1, n_units], в единицах Гц (спайков/с).
+            tf.Tensor, shape = [B, n_units], в единицах Гц (спайков/с).
             Значения неотрицательны.
         """
         raise NotImplementedError
@@ -332,7 +335,7 @@ class PopulationModel(tf.keras.layers.Layer):
 
         Обязательный ключ: 'firing_rate'.
         Опциональные ключи (если модель поддерживает):
-            'v_mean'  — средний мембранный потенциал, shape [1, n_units].
+            'v_mean'  — средний мембранный потенциал, shape [B, n_units].
             'w_mean'  — среднее адаптационное переменное.
             'lfp_proxy' — прокси LFP.
 
@@ -355,86 +358,9 @@ class PopulationModel(tf.keras.layers.Layer):
         extra_inputs: TensorType | None = None,
     ) -> TensorType:
         """
-        Вычисляет выходной сигнал генератора для данной временной последовательности.
-
-        Args:
-            t: время в мс. shape = [batch, T].
-            extra_inputs: дополнительные входные данные (например, координаты).
-                          shape = [batch, T, n_extra_cols].
-                          Если None — генератор использует внутреннюю траекторию.
-
-        Returns:
-            tf.Tensor, shape = [batch, n_units].
-        """
-        raise NotImplementedError
-
-    def adjoint_derivatives(
-        self,
-        adjoint_state: StateList,
-        state: StateList,
-        total_synaptic_input: dict[str, TensorType],
-    ) -> StateList:
-        """
-        Вычисляет производные сопряжённого состояния назад во времени.
-
-        Сопряжённая система ОДУ для adjoint state method:
-            dλ/dt = -J^T @ λ
-
-        где λ — сопряжённое состояние (adjoint_state),
-        J = ∂derivatives/∂state — якобиан производных по состоянию.
-
-        Args:
-            adjoint_state: текущее сопряжённое состояние — список тензоров.
-            state: текущее состояние популяции — список тензоров.
-            total_synaptic_input: {'I_syn': [...], 'g_syn': [...]}.
-
-        Returns:
-            list of tf.Tensor — производные сопряжённого состояния dλ/dt.
-        """
-        raise NotImplementedError
-
-    def synaptic_coupling(
-        self,
-        adjoint_state: StateList,
-        state: StateList,
-        total_synaptic_input: dict[str, TensorType],
-    ) -> tuple[TensorType, TensorType]:
-        """
-        Вычисляет λ_I и λ_g — сопряжённые I_syn и g_syn.
-
-        λ_I = λ^T @ ∂f/∂I_syn = sum_i λ_i * ∂f_i/∂I_syn
-        λ_g = λ^T @ ∂f/∂g_syn = sum_i λ_i * ∂f_i/∂g_syn
-
-        Args:
-            adjoint_state: λ популяции.
-            state: состояние популяции.
-            total_synaptic_input: {'I_syn': [...], 'g_syn': [...]}.
-
-        Returns:
-            (lam_I, lam_g): тензоры [batch, n_units], вклад для обратного
-            распространения через синаптический ток.
-        """
-        raise NotImplementedError
-
-    def parameter_jacobian(
-        self,
-        param_name: str,
-        state: StateList,
-        total_synaptic_input: dict[str, TensorType],
-    ) -> TensorType:
-        """
-        Вычисляет ∂derivatives/∂param — якобиан производных по параметру.
-
-        Used in adjoint method for computing parameter gradients:
-            ∂L/∂param = ∫ adjoint_state^T @ (∂derivatives/∂param) dt
-
-        Args:
-            param_name: имя параметра.
-            state: текущее состояние популяции.
-            total_synaptic_input: {'I_syn': [...], 'g_syn': [...]}.
-
-        Returns:
-            Tensor той же формы что parameter.
+        Keras-интерфейс популяции. Пошаговая динамика NetworkRNN
+        определяется через derivatives()/get_firing_rate(), а не через
+        временной scan в этом методе.
         """
         raise NotImplementedError
 
@@ -654,109 +580,13 @@ class SynapseModel(tf.keras.layers.Layer):
         """Аналогично PopulationModel.parameter_spec."""
         raise NotImplementedError
 
-    def adjoint_derivatives(
-        self,
-        adjoint_state: StateList,
-        state: StateList,
-        pre_firing_rate: TensorType,
-        post_voltage: TensorType,
-    ) -> StateList:
-        """
-        Вычисляет производные сопряжённого состояния синапса.
-
-        dλ/dt = -J_syn^T @ λ
-
-        где J_syn = ∂derivatives/∂state (якобиан внутренней динамики).
-
-        Args:
-            adjoint_state: сопряжённое состояние синапса λ_syn.
-            state: текущее состояние синапса.
-            pre_firing_rate: [batch, n_pre] Гц.
-            post_voltage: [batch, n_post] мВ.
-
-        Returns:
-            list of tf.Tensor — dλ_syn/dt, той же структуры что state.
-        """
-        raise NotImplementedError
-
-    def parameter_jacobian(
-        self,
-        param_name: str,
-        state: StateList,
-        pre_firing_rate: TensorType,
-        post_voltage: TensorType,
-    ) -> TensorType:
-        """
-        ∂derivatives/∂param для синаптических параметров.
-
-        Args:
-            param_name: имя параметра синапса.
-            state: текущее состояние синапса.
-            pre_firing_rate: [batch, n_pre] Гц.
-            post_voltage: [batch, n_post] мВ.
-
-        Returns:
-            Tensor той же формы что и параметр (или broadcast-совместимой).
-        """
-        raise NotImplementedError
-
-    def compute_current_state_vjp(
-        self,
-        lam_I: TensorType,
-        lam_g: TensorType,
-        state: StateList,
-        pre_firing_rate: TensorType,
-        post_voltage: TensorType,
-    ) -> StateList:
-        """
-        VJP от тока и проводимости по состоянию синапса.
-
-        coupling = (∂I_syn/∂state)^T @ lam_I + (∂g_syn/∂state)^T @ lam_g
-
-        Args:
-            lam_I: [batch, n_post] — сопряжённый ток от популяции.
-            lam_g: [batch, n_post] — сопряжённая проводимость от популяции.
-            state: текущее состояние синапса.
-            pre_firing_rate: [batch, n_pre].
-            post_voltage: [batch, n_post].
-
-        Returns:
-            list of tf.Tensor — вклад в λ_syn, той же структуры что state.
-        """
-        raise NotImplementedError
-
-    def compute_current_param_grad(
-        self,
-        lam_I: TensorType,
-        lam_g: TensorType,
-        state: StateList,
-        pre_firing_rate: TensorType,
-        post_voltage: TensorType,
-    ) -> dict[str, TensorType]:
-        """
-        Gradients for parameters that affect compute_current (not derivatives).
-
-        dparam += dt * ((∂I_syn/∂param)^T @ lam_I + (∂g_syn/∂param)^T @ lam_g)
-
-        Args:
-            lam_I: [batch, n_post].
-            lam_g: [batch, n_post].
-            state: текущее состояние синапса.
-            pre_firing_rate: [batch, n_pre].
-            post_voltage: [batch, n_post].
-
-        Returns:
-            Dict param_name → gradient contribution (shape matching parameter).
-        """
-        raise NotImplementedError
-
 
 class BaseInputGenerator(tf.keras.layers.Layer):
     """
     Базовый класс для генератора входных сигналов.
 
-    Генератор оборачивается в InputPopulation и подключается к
-    динамическим популяциям через полноценные синапсы (SynapseModel).
+    Генератор предвычисляет частоты для NetworkGraph.declare_input();
+    упакованные через pack_inputs() значения передаются в NetworkRNN.call().
 
     Семантика n_units:
         n_units — число независимых входных каналов одного типа.

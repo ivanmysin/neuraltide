@@ -10,22 +10,28 @@ grad_mode) и согласован с конечными разностями; F
 координаты согласованы с FD, фиксированные исключены и заморожены.
 """
 
+import warnings
+
 import numpy as np
 import pytest
 import tensorflow as tf
 
 import neuraltide.config
+from neuraltide.core.network import NetworkGraph, NetworkRNN
+from neuraltide.integrators import EulerIntegrator
 from neuraltide.optimization import (
     CalibrationProblem,
     Experiment,
     FrozenProblem,
     ObservationSpec,
     ParameterEntry,
+    ParameterSpace,
     ResidualLoss,
     StateLocator,
     minimize_lbfgsb,
     taylor_test,
 )
+from neuraltide.populations import WilsonCowan
 
 
 def _vg(problem):
@@ -351,6 +357,86 @@ class TestFrozenProblem:
             FrozenProblem(problem, fixed={"nope/param": 1.0})
         with pytest.raises(ValueError, match="both free and fixed"):
             FrozenProblem(problem, free_names=["exc/tau"], fixed={"exc/tau": 8.0})
+
+    # -- guard памяти eager-пути (Task 2, ветка NOT_REPRODUCED) ----------
+
+    def _build_wide(self, batch=2, compiled=False):
+        """Широкая сеть (size > 64) с батчевым протоколом для guard-тестов."""
+        dt = 0.5
+        n_pops = 35  # 2 trainable-записи на популяцию -> size = 70
+        graph = NetworkGraph(dt=dt)
+        graph.declare_input("in", n_units=1)
+        for i in range(n_pops):
+            graph.add_population(
+                f"p{i}",
+                WilsonCowan(
+                    dt=dt,
+                    params={
+                        "tau": {
+                            "value": [10.0],
+                            "trainable": True,
+                            "min": 1.0,
+                            "max": 50.0,
+                        },
+                        "a": 1.0,
+                        "theta": 0.0,
+                        "w": 0.2,
+                        "I_ext": {"value": [0.5], "trainable": True},
+                        "max_rate": 100.0,
+                    },
+                    name=f"p{i}",
+                ),
+            )
+        network = NetworkRNN(graph, EulerIntegrator())
+        n_steps = 8
+        dtype = neuraltide.config.get_dtype()
+        t_seq = tf.constant(
+            np.broadcast_to(
+                (np.arange(n_steps) * dt)[None, :, None], (batch, n_steps, 1)
+            ),
+            dtype=dtype,
+        )
+        inputs = graph.pack_inputs({"in": tf.ones((batch, n_steps, 1), dtype=dtype)})
+        target = network(t_seq, inputs=inputs).firing_rates["p0"]
+        loss = ResidualLoss(
+            [ObservationSpec(name="obs", population="p0", target=target, sigma=2.0)]
+        )
+        space = ParameterSpace.from_network(network)
+        return CalibrationProblem(
+            network,
+            space,
+            t_seq,
+            inputs=inputs,
+            objective=loss,
+            compiled=compiled,
+        )
+
+    @staticmethod
+    def _guard_warnings(func):
+        with warnings.catch_warnings(record=True) as rec:
+            warnings.simplefilter("always")
+            func()
+        return [w for w in rec if "repro_frozen" in str(w.message)]
+
+    def test_eager_memory_guard_warns_large_batched_space(self):
+        problem = self._build_wide(batch=2, compiled=False)
+        assert problem.compiled is False
+        assert problem.parameter_space.size > 64
+        hits = self._guard_warnings(lambda: FrozenProblem(problem))
+        assert len(hits) == 1
+        assert "compiled=True" in str(hits[0].message)
+
+    def test_eager_memory_guard_silent_when_compiled(self):
+        problem = self._build_wide(batch=2, compiled=True)
+        assert self._guard_warnings(lambda: FrozenProblem(problem)) == []
+
+    def test_eager_memory_guard_silent_small_space(self, l0_problem):
+        assert l0_problem.parameter_space.size <= 64
+        assert self._guard_warnings(lambda: FrozenProblem(l0_problem)) == []
+
+    def test_eager_memory_guard_silent_batch_one(self):
+        problem = self._build_wide(batch=1, compiled=False)
+        assert self._guard_warnings(lambda: FrozenProblem(problem)) == []
 
 
 class TestNonTrainableEntries:

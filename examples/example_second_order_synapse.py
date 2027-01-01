@@ -12,6 +12,9 @@
     I_syn = gsyn_max * g_s * (e_r - V)
 """
 
+import matplotlib
+
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import tensorflow as tf
@@ -123,8 +126,8 @@ for step in range(len(t_values)):
         pre_rate, post_v, syn_state, syn_entry.model.dt
     )
 
-    g_s_hist.append(syn_state[0][0].numpy())
-    dg_s_hist.append(syn_state[1][0].numpy())
+    g_s_hist.append(syn_state[0][0, 0].numpy())
+    dg_s_hist.append(syn_state[1][0, 0].numpy())
     I_syn_hist.append(current_dict["I_syn"][0].numpy())
     g_syn_hist.append(current_dict["g_syn"][0].numpy())
 

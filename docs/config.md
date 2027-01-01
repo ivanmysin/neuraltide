@@ -145,6 +145,10 @@ class NetworkConfig:
 Строит NetworkRNN из конфигурации. Возвращает кортеж `(network, generators)`.
 
 ```python
+import tensorflow as tf
+import neuraltide.inputs
+import neuraltide.populations
+import neuraltide.synapses
 from neuraltide.config.schema import (
     NetworkConfig,
     PopulationConfig,
@@ -208,8 +212,9 @@ config = NetworkConfig(
 # Возвращает (network, generators)
 network, generators = build_network_from_config(config)
 
-# Предвычисление входных частот
-inputs = graph.pack_inputs({name: gen(t_seq) for name, gen in generators.items()})
+# Предвычисление входных частот в порядке config.inputs / declare_input
+inputs = tf.concat([gen(t_seq) for gen in generators.values()], axis=-1)
+output = network(t_seq, inputs=inputs)
 ```
 
 ### Пример: полная конфигурация сети E-I с NMDA

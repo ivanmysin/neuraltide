@@ -211,6 +211,7 @@ plot_dataset(data, max_t=500)  # Показать первые 500 мс
 import numpy as np
 import tensorflow as tf
 from neuraltide.data import load_dataset
+from neuraltide.training import MSELoss, Trainer
 
 data = load_dataset("training_data.h5")
 
@@ -222,9 +223,10 @@ target = {
     for name in data.target_names
 }
 
-# Обучение
+# Цели хранятся в loss; отдельного аргумента target у Trainer.fit нет
+loss_fn = MSELoss(target)
 trainer = Trainer(network, loss_fn, optimizer)
-history = trainer.fit(t_seq, inputs=inputs, target=target, epochs=100)
+history = trainer.fit(t_seq, inputs=inputs, epochs=100)
 ```
 
 ### Сохранение результатов симуляции

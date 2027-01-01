@@ -360,7 +360,8 @@ class CalibrationProblem:
         chunk_length: None (default) — целый прогон одним сканом; иначе
             чанкованный прогон сегментами длины chunk_length с памятью
             градиента O(chunk_length) (см. NetworkRNN.call). Несовместим с
-            grad_mode='adjoint' (adjoint имеет собственную память O(1)).
+            grad_mode='adjoint' (adjoint хранит O(T) стекированных состояний;
+            O(1) по T — только его локальные графы шага).
         chunk_grad: 'checkpointed' (default, точный BPTT с пересчётом
             сегментов) | 'truncated' (дёшево, градиент смещён).
         compiled: если True, value_and_gradient / evaluate / residual
@@ -377,6 +378,14 @@ class CalibrationProblem:
             ядра лениво. Ключ кэша ядер — id объектов (задача держит
             ссылки); мутирование objective по месту ядром не
             отслеживается.
+        jit_compile: если True (требует compiled=True), ядра eval_core/
+            grad_core компилируются через XLA (tf.function(jit_compile=
+            True)). По умолчанию выключено. Ограничения XLA на градиент
+            те же, что у NetworkRNN/Trainer (см. docs/optimization.md):
+            градиент под XLA не компилируется для AdaptiveRKIntegrator и
+            ExponentialEulerIntegrator — падение InvalidArgumentError при
+            первом вызове value_and_gradient (ранняя валидация, как и у
+            NetworkRNN, не делается).
 
     Счётчики n_forward / n_gradient и накопленный wall_time хранятся в
     разделяемом self._counters и копируются в каждый Evaluation.
@@ -393,10 +402,14 @@ class CalibrationProblem:
         grad_mode: str = "assign",
         held_out: Sequence[Experiment] | None = None,
         compiled: bool = False,
-        jit_compile: bool = False,
         chunk_length: int | None = None,
         chunk_grad: str = "checkpointed",
+        jit_compile: bool = False,
     ):
+        if jit_compile and not compiled:
+            raise ValueError(
+                "CalibrationProblem: jit_compile=True требует compiled=True."
+            )
         if grad_mode not in _GRAD_MODES:
             raise ValueError(
                 f"CalibrationProblem: unknown grad_mode '{grad_mode}'. "
@@ -405,8 +418,8 @@ class CalibrationProblem:
         if grad_mode == "adjoint" and chunk_length is not None:
             raise ValueError(
                 "CalibrationProblem: chunk_length с grad_mode='adjoint' "
-                "не поддержан (adjoint имеет собственную память O(1); "
-                "смешение не реализовано). Используйте grad_mode='bptt' "
+                "не поддержан (adjoint хранит O(T) состояний; смешение "
+                "не реализовано). Используйте grad_mode='bptt' "
                 "или chunk_length=None."
             )
         if chunk_length is not None and chunk_grad not in (
@@ -432,13 +445,13 @@ class CalibrationProblem:
         self.grad_mode = grad_mode
         self.held_out: list[Experiment] = list(held_out or [])
         self.compiled = bool(compiled)
-        self.jit_compile = bool(jit_compile)
         self.chunk_length = chunk_length
         self.chunk_grad = chunk_grad
+        self.jit_compile = bool(jit_compile)
         # Кэш compiled-ядер: ключ (experiment, id(objective), id(t),
-        # id(inputs), chunk_length, chunk_grad) — см. _get_compiled_core.
-        # Начальное состояние протокола — аргумент ядра, материализуется
-        # при каждом вызове.
+        # id(inputs), chunk_length, chunk_grad, jit_compile) — см.
+        # _get_compiled_core. Начальное состояние протокола — аргумент
+        # ядра, материализуется при каждом вызове.
         self._core_cache: dict[Any, _CompiledCore] = {}
 
         self._counters: dict[str, Any] = {
@@ -841,6 +854,7 @@ class CalibrationProblem:
             "compiled": self.compiled,
             "chunk_length": self.chunk_length,
             "chunk_grad": self.chunk_grad,
+            "jit_compile": self.jit_compile,
         }
         kwargs.update(overrides)
         view = CalibrationProblem(**kwargs)
@@ -1078,6 +1092,9 @@ class MultiExperimentProblem:
             — eager-сложение тензоров снаружи (d/dφ Σ = Σ d/dφ);
             начальное состояние эксперимента — аргумент ядра
             (in-place смена exp.initial_state отражается немедленно).
+        jit_compile: если True (требует compiled=True), ядра компилируются
+            через XLA (см. CalibrationProblem); ограничения XLA на градиент
+            те же, что у NetworkRNN/Trainer.
         vectorize: если True, обучающие эксперименты прогоняются ОДНИМ
             батч-прогоном сети (этап 3): требуются одинаковые длины T и
             согласованный профиль входов (None у всех / тензоры одинаковой
@@ -1120,7 +1137,12 @@ class MultiExperimentProblem:
         vectorize: bool = False,
         chunk_length: int | None = None,
         chunk_grad: str = "checkpointed",
+        jit_compile: bool = False,
     ):
+        if jit_compile and not compiled:
+            raise ValueError(
+                "MultiExperimentProblem: jit_compile=True требует compiled=True."
+            )
         if grad_mode not in _GRAD_MODES:
             raise ValueError(
                 f"MultiExperimentProblem: unknown grad_mode '{grad_mode}'. "
@@ -1207,10 +1229,12 @@ class MultiExperimentProblem:
             "wall_time": 0.0,
         }
         self.compiled = bool(compiled)
+        self.jit_compile = bool(jit_compile)
         # Кэш compiled-ядер: ключ (experiment_name, id(objective), id(t),
-        # id(inputs)) — та же семантика, что у
-        # CalibrationProblem._get_compiled_core. Начальное состояние
-        # эксперимента — аргумент ядра, материализуется при каждом вызове.
+        # id(inputs), chunk_length, chunk_grad, jit_compile) — та же
+        # семантика, что у CalibrationProblem._get_compiled_core.
+        # Начальное состояние эксперимента — аргумент ядра, материализуется
+        # при каждом вызове.
         self._core_cache: dict[Any, _CompiledCore] = {}
         self.chunk_length = chunk_length
         self.chunk_grad = chunk_grad
@@ -1309,6 +1333,7 @@ class MultiExperimentProblem:
             ),
             self.chunk_length,
             self.chunk_grad,
+            self.jit_compile,
         )
         core = self._vcore_cache.get(key)
         if core is None:
@@ -1325,6 +1350,7 @@ class MultiExperimentProblem:
                 ),
                 chunk_length=self.chunk_length,
                 chunk_grad=self.chunk_grad,
+                jit_compile=self.jit_compile,
             )
             core.build()
             self._vcore_cache[key] = core
@@ -1476,6 +1502,7 @@ class MultiExperimentProblem:
             id(exp.inputs),
             self.chunk_length,
             self.chunk_grad,
+            self.jit_compile,
         )
         core = self._core_cache.get(key)
         if core is None:
@@ -1489,6 +1516,7 @@ class MultiExperimentProblem:
                 grad_mode=self.grad_mode,
                 chunk_length=self.chunk_length,
                 chunk_grad=self.chunk_grad,
+                jit_compile=self.jit_compile,
             )
             core.build()
             self._core_cache[key] = core
@@ -1977,6 +2005,61 @@ class MultiExperimentProblem:
 # FrozenProblem
 # ---------------------------------------------------------------------------
 
+# Порог полного пространства φ для eager-предупреждения FrozenProblem:
+# замер сценария tests/crashers/repro_frozen.py (142 trainable-записи,
+# B=12, T=1000, compiled=False) дал пик RSS 2.4 ГБ — свежая eager-лента
+# каждой итерации L-BFGS-B удерживает backward-граф поверх скана по всем
+# источникам полного φ (_chain_gradient, _state.py). Порог ~половина
+# масштаба замера — зона, где тот же паттерн (batch > 1) уже заметен.
+_FROZEN_EAGER_MEM_GUARD_SIZE = 64
+
+
+def _t_sequence_shape(t_seq) -> tuple[int, int] | None:
+    """(batch, n_steps) временной последовательности; None — не определить.
+
+    Конвенция форм пакета: [batch, T, 1] / [batch, T] / [T, 1] / [T]
+    (NetworkRNN при call авто-расширяет до [batch, T, 1]). Общая основа
+    guard'ов памяти (FrozenProblem, robust.balanced_gradient).
+    """
+    if t_seq is None:
+        return None
+    shape = (
+        t_seq.shape.as_list() if isinstance(t_seq, tf.Tensor) else list(np.shape(t_seq))
+    )
+    if not shape or any(dim is None for dim in shape):
+        return None
+    if len(shape) >= 3:
+        return int(shape[0]), int(shape[1])
+    if len(shape) == 2 and shape[-1] != 1:
+        return int(shape[0]), int(shape[1])  # [batch, T]
+    if len(shape) == 2:
+        return 1, int(shape[0])  # [T, 1]
+    return 1, int(shape[0])  # [T]
+
+
+def _t_sequence_batch(t_seq) -> int | None:
+    """Батч временной последовательности ([batch, T, 1]); None — не определить."""
+    shape_bt = _t_sequence_shape(t_seq)
+    if shape_bt is None:
+        return None
+    return shape_bt[0]
+
+
+def _base_problem_batch(problem) -> int | None:
+    """Оценка батча протокола базовой задачи (None — недоступна)."""
+    t_seq = getattr(problem, "t_sequence", None)
+    if t_seq is not None:
+        return _t_sequence_batch(t_seq)
+    batches = [
+        b
+        for b in (
+            _t_sequence_batch(getattr(exp, "t_sequence", None))
+            for exp in getattr(problem, "experiments", ()) or ()
+        )
+        if b is not None
+    ]
+    return max(batches) if batches else None
+
 
 class FrozenProblem:
     """
@@ -2008,6 +2091,15 @@ class FrozenProblem:
     непустом fixed оценивает точку compose(pack()) — текущие свободные
     координаты и значения fixed — и поэтому переводит модель в неё: иначе
     потеря считалась бы при значениях модели, а не при fixed.
+
+    Профиль памяти: при базе с compiled=False value_and_gradient идёт
+    eager-лентой базы — свежий backward-граф на каждый вызов по всем
+    источникам полного φ, затем gather по _free_index. На большом полном
+    пространстве с батчевым протоколом это измеренно тяжело (сценарий
+    tests/crashers/repro_frozen.py: 142 записи, B=12, T=1000 — пик
+    RSS 2.4 ГБ); __init__ выдаёт UserWarning с рекомендацией
+    compiled=True у базы. При compiled=True базы градиент считается
+    через её кэшированное compiled-ядро — eager-ленты нет.
     """
 
     def __init__(
@@ -2092,6 +2184,35 @@ class FrozenProblem:
             pos += n
         self._free_index = (
             np.concatenate(free_index) if free_index else np.zeros(0, dtype=int)
+        )
+        self._maybe_warn_eager_memory(space)
+
+    def _maybe_warn_eager_memory(self, space: ParameterSpace) -> None:
+        """
+        UserWarning при рискованном eager-пути value_and_gradient.
+
+        Условия: база без compiled-ядра, полное пространство больше
+        _FROZEN_EAGER_MEM_GUARD_SIZE и протокол батчевый (батч > 1, где
+        определяется). Только предупреждение — вызовы не ломаются.
+        """
+        if getattr(self._problem, "compiled", False):
+            return
+        if space.size <= _FROZEN_EAGER_MEM_GUARD_SIZE:
+            return
+        batch = _base_problem_batch(self._problem)
+        if batch is not None and batch <= 1:
+            return
+        warnings.warn(
+            f"FrozenProblem: eager value_and_gradient на большом полном "
+            f"пространстве (size={space.size}, batch={batch}, "
+            f"compiled=False): каждая итерация оптимизатора строит "
+            f"свежий backward-граф поверх скана по всем trainable-записям "
+            f"базы (замер tests/crashers/repro_frozen.py: 142 записи, "
+            f"B=12, T=1000 — пик RSS 2.4 ГБ). Рекомендуется собрать "
+            f"базовую задачу с compiled=True — градиент тогда считается "
+            f"через кэшированное compiled-ядро.",
+            UserWarning,
+            stacklevel=3,
         )
 
     # ------------------------------------------------------------------

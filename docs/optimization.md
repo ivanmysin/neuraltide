@@ -340,11 +340,13 @@ result = dt_continuation(
 ```python
 from neuraltide.optimization import (
     residual_jacobian,
+    residual_jacobian_fd,
     value_and_gradient_checkpointed,
     truncated_bptt,
 )
 
 jac = residual_jacobian(problem, phi_best)  # JacobianResult (J, r, loss)
+jac_fd = residual_jacobian_fd(problem, phi_best)  # то же через FD, method='fd'
 ckpt = value_and_gradient_checkpointed(problem, phi0, segment_length=100)
 tb = truncated_bptt(
     problem, phi0, tf.keras.optimizers.Adam(0.05), horizon=100, epochs=3
@@ -358,7 +360,21 @@ print(tb.free_run_loss)  # обязательный полный прогон п
   якобиан невязок по столбцам через n unit-JVP; невязки считаются один раз
   и переиспользуются для всех столбцов, поэтому стоимость — n+1 прямых
   прогонов (а не 2n); при `n > max_params` без `force` — `ValueError` с
-  честной оценкой стоимости и альтернативами;
+  честной оценкой стоимости и альтернативами. При оценке стоимости
+  `n·T·B >= 10⁴` (порог `_JACOBIAN_COST_WARN_THRESHOLD`; калибровка
+  заданному порогу стоимости) — одноразовый `UserWarning`:
+  метод валиден, но на больших задачах ожидание значительное (тангенты живут на
+  каждом шаге скана; эскалация 142/T=1000/B=4 — >1 ч, см.
+  `tests/crashers/repro_jacobian.py`);
+- `residual_jacobian_fd(problem, phi, *, rel_step=None, param_chunks=None)`
+  — тот же `JacobianResult` центральными конечными разностями через
+  `problem.residual` (2n+1 прогонов, `method='fd'`): без forwardprop и
+  тангентов на шагах скана, поэтому устойчив на больших задачах, где
+  forward-вариант непригоден по скорости; шаг h dtype-aware (float64:
+  1e-5, float32: 1e-3) или `rel_step · max(|φ_i|, 1)`; `param_chunks`
+  (int — размер группы, или список групп индексов) обрабатывает параметры
+  группами для контроля памяти, результат от разбивки не зависит. На малой
+  задаче в float64 FD и forward-якобиан согласованы до ~1e-4;
 - `value_and_gradient_checkpointed` — сегментный прогон с переносом
   final_state и checkpointing (`tf.recompute_grad` при подтверждённом probe,
   иначе ручной `tf.custom_gradient` fallback); градиент совпадает с plain BPTT;
@@ -400,8 +416,9 @@ augmented Lagrangian). Residual-раскладка `r = [r_data; √w·gap_k]` �
 `0->1, 1->2, ...` и `finalize`/`to_single_shooting_problem` сохраняются
 (single shooting стартует из base state). `initialize_from_single_shooting`
 не создаёт переменные для фиксированного сегмента 0.
-`BrunelFokkerPlanck` не поддерживается (буфер задержки и неявный шаг
-несовместимы с точной сегментацией) — честный `NotImplementedError`.
+`BrunelFokkerPlanck` и `PhysioLIFPopulation` не поддерживаются (буфер
+задержки и CFL-субшагивание несовместимы с точной сегментацией) — честный
+`NotImplementedError`.
 
 ## Continuation-расписания (`schedules`)
 
@@ -696,10 +713,10 @@ finally:
 
 ## Компилируемый режим (tf.function)
 
-По умолчанию всё считается в eager TensorFlow — удобно для отладки, но
-каждая итерация оптимизатора платит Python-оверхед за построение графа
-операций. Два независимых механизма компиляции снимают большую его часть
-(оба опциональны; eager остаётся fallback):
+Optimization API по умолчанию работает в eager TensorFlow — это удобно
+для отладки. При этом скан `NetworkRNN` и train step `Trainer` всегда
+исполняются через `tf.function`. Дополнительные режимы компиляции управляются
+независимо:
 
 **1. Keras-путь: `NetworkRNN(jit_compile=...)` / `Trainer(jit_compile=...)`.**
 Скан симуляции и train step всегда исполняются через `tf.function` с
@@ -710,7 +727,9 @@ finally:
 `ExponentialEulerIntegrator` (InvalidArgumentError «fixed tensor list
 size»). `run_eagerly=True` и `jit_compile=True` несовместимы (ValueError);
 `grad_method='adjoint'` с `jit_compile=True` пока не поддержан
-(NotImplementedError).
+(NotImplementedError). Смешение non-jit и XLA градиентных трассировок на
+одной сети изолировано автоматически (см. «Краши и деградации градиентной
+машинерии» в [troubleshooting.md](troubleshooting.md)).
 
 **2. Optimization-путь: `CalibrationProblem(..., compiled=True)` /
 `MultiExperimentProblem(..., compiled=True)`.**
@@ -724,7 +743,12 @@ size»). `run_eagerly=True` и `jit_compile=True` несовместимы (Valu
 (`time_slice` / `with_objective` / `with_inputs` / `with_initial_state`)
 создают новые ядра лениво; явное `initial_state` протокола — аргумент
 ядра, in-place смена отражается немедленно; мутирование objective по
-месту ядром не отслеживается.
+месту ядром не отслеживается. Флаг `jit_compile=True` требует `compiled=True` (иначе конструктор
+поднимает `ValueError`) и дополнительно компилирует ядра через XLA;
+ограничения XLA на градиент те же, что у
+Keras-пути (см. выше — `AdaptiveRKIntegrator` / `ExponentialEulerIntegrator`
+падают InvalidArgumentError при первом вызове; ранняя валидация не
+делается). Флаг входит в ключ кэша ядер и наследуется view-хелперами.
 
 **Когда включать.** Длинные горизонты T и много итераций (L-BFGS-B,
 DE, мультистарт): compiled/jit убирают Python-оверхед за итерацию
@@ -734,9 +758,23 @@ forward-чувствительности (forward-AD несовместим с �
 gradient-прогонами на одном экземпляре сети — см. ограничения ниже);
 сценарии с частой сменой objective по месту.
 
+**XLA и смена φ.** Значение φ является аргументом compiled-ядра и не входит
+в его ключ кэша, поэтому смена φ сама по себе не создаёт новый граф. При
+этом XLA-компиляция и первое исполнение добавляют затраты, а их баланс с
+выигрышем зависит от сети, протокола, версии TensorFlow и устройства.
+
+**Как выбрать режим.** Сравнивайте `compiled=True` с `jit_compile=False` и
+`True` на полном рабочем цикле своей задачи, включая компиляцию и все
+итерации оптимизатора. Воспроизводимый сценарий замера —
+`benchmarks/g1_calibration_xla.py`; для графового скана —
+`benchmarks/g0_graph_mode.py`. Повторные вычисления с неизменными формами
+(FIM, bootstrap, predict-only) обычно удобнее для XLA, чем короткие серии
+вызовов. Для несовместимых интеграторов и отладки оставляйте
+`jit_compile=False`.
+
 ## Запуск на GPU
 
-Пакет полностью `tf.function`-совместим (этап 1): скан `NetworkRNN`
+Пакет полностью `tf.function`-совместим: скан `NetworkRNN`
 исполняется через закреплённый граф с динамическими T и batch — один
 граф на любые длины протокола и размеры батча, ретрейсинга при смене
 размеров нет. На GPU дополнительных изменений кода не требуется.
@@ -756,8 +794,8 @@ print(tf.config.list_physical_devices("GPU"))
 вычисления на GPU (placement по умолчанию TF); при нескольких
 устройствах явное размещение — `with tf.device("/GPU:0"): ...`.
 
-**dtype.** На GPU рекомендуется float32: float64 работает, но в 3–10 и
-больше раз медленнее. Тип задаётся до создания любых объектов:
+**dtype.** На GPU рекомендуется float32: float64 поддерживается, но обычно
+медленнее. Тип задаётся до создания любых объектов:
 
 ```python
 import neuraltide
@@ -788,7 +826,7 @@ XLA-поверх (проверено на TF 2.21: градиент под XLA �
 `python benchmarks/g0_graph_mode.py` — штатные цифры CPU; на GPU
 перезапустите для своей машины.
 
-## Чанкинг длинных протоколов (этап 4)
+## Чанкинг длинных протоколов
 
 Длинный горизонт T держит активации всех шагов для BPTT (память O(T)).
 `chunk_length=L` разбивает прогон на сегменты длины L (carry = final_state
@@ -812,8 +850,9 @@ XLA-поверх (проверено на TF 2.21: градиент под XLA �
 `Trainer(chunk_length=...)`, `CalibrationProblem`/`MultiExperimentProblem`
 (`chunk_length=...`; view-хелперы наследуют — срез чанкуется внутри себя);
 `return_rates=False` для predict-only без конкатенации rates.
-Несовместимости: `grad_method='adjoint'` (у adjoint собственная память
-O(1) — ValueError); чанкинг требует статической длины T; XLA-путь
+Несовместимости: `grad_method='adjoint'` (ValueError; adjoint хранит
+стекированные состояния O(T), а O(1) по T относится только к его локальным
+графам шага/Python-объектам); чанкинг требует статической длины T; XLA-путь
 (`jit_compile`) с чанкингом не валидирован. stability-штраф чанкованного
 прогона — взвешенное среднее сегментных итогов Σ(stab_k·L_k)/T; при
 `stability_penalty_weight>0` результат зависит от разбиения (в отличие
@@ -822,19 +861,20 @@ weight=0 (default).
 
 ## Ограничения
 
-- **Eager по умолчанию**: методы задач работают в eager TensorFlow;
+- **Eager по умолчанию в optimization API**: методы задач работают в eager TensorFlow;
   компилируемый режим (`compiled=True`) — опция, см. раздел
   «Компилируемый режим (tf.function)» выше;
-- **Batch сети B>1 (этап 2)**: `NetworkRNN` поддерживает произвольный
+- **Batch сети B>1**: `NetworkRNN` поддерживает произвольный
   батч (состояния `[B, n]`, синапсы `[B, n_pre, n_post]`); один батч-прогон
-  эквивалентен B индивидуальным с общим протоколом (значения и градиенты).
-  Все слоты батча исполняют один и тот же протокол; `InputPopulation`
+  эквивалентен B индивидуальным (значения и градиенты). Длина T и ширина
+  входных каналов общие, а значения `t_sequence`/`inputs` и начальные
+  состояния могут различаться по слотам; `InputPopulation`
   внутри полного скана не поддержан; split-шаги жёстких интеграторов
   (`Rosenbrock`/`IMEX`/`Exponential` population step) — только batch=1.
   Пакетная оценка кандидатов optimization-слоя по-прежнему послойная
   (`evaluate_candidates`), не тензорный batch; `predictive_intervals` —
   по одному кандидату за раз;
-- **Векторный режим экспериментов (этап 3)**:
+- **Векторный режим экспериментов**:
   `MultiExperimentProblem(..., vectorize=True)` прогоняет все обучающие
   эксперименты одним батч-прогоном (одинаковые T и профиль входов —
   обязательны, иначе ValueError; default False = цикловой режим без
@@ -863,6 +903,8 @@ weight=0 (default).
   условий нет); инициализация shooting-состояний `x0s/*` из данных не
   реализована — доступен только перенос `initialize_from_single_shooting()`;
   `MultipleShootingProblem` строится только поверх `CalibrationProblem`;
+  `BrunelFokkerPlanck` и `PhysioLIFPopulation` не поддерживаются из-за
+  буфера задержки и CFL-субшагивания (`NotImplementedError`);
 - **FIM по якобиану**: `compute_fim` принимает готовый `JacobianResult`;
   качество FIM — качество J (forward sensitivities либо конечные разности);
   интервалы профиля — для гауссова шума с известной sigma, для huber/robust
@@ -882,8 +924,7 @@ weight=0 (default).
   intra-op потоки (worker'ы по умолчанию ограничены `tf_threads=1`, см.
   раздел `parallel`); tensor candidate-batch не поддержан;
 - **Балансировка — BPTT-only**: PCGrad/CAGrad/GradNorm/self-adaptive веса
-  не работают с adjoint-режимом (`NotImplementedError`); аналитический
-  adjoint Trainer для этих целей не поддержан;
+  не работают с дискретным adjoint-режимом Trainer (`NotImplementedError`);
 - **Адаптивные веса — суррогаты**: пересчёт по наблюдённым losses/градиентам,
   не совместное обучение log-sigma; baseline FixedWeights обязателен для
   честного сравнения;

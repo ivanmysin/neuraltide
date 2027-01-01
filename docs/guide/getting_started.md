@@ -34,13 +34,9 @@ NeuralTide — библиотека для дифференцируемого м
 
 ## Установка и требования
 
-**Когда использовать.** Стандартная установка из PyPI подходит для
-большинства пользователей; установка из исходников — для разработчиков
-и тех, кому нужна конкретная версия из репозитория.
-
-Требования: Python 3.12+, TensorFlow 2.x, NumPy. Пакет пока не опубликован
-на PyPI, поэтому установка выполняется из исходников репозитория (после
-публикации на PyPI станет доступна команда `pip install neuraltide`):
+Требования: Python 3.12+, TensorFlow 2.16+, NumPy 1.26+, SciPy 1.15+.
+Основной способ установки — из исходников репозитория; пакет пока не
+опубликован на PyPI:
 
 ```bash
 git clone https://github.com/ivanmysin/neuraltide.git
@@ -89,7 +85,7 @@ neuraltide.config.set_dtype(tf.float64)  # строго до создания м
 
 | Объект | Роль | Основные классы |
 |--------|------|-----------------|
-| Популяция | Динамика mean-field, выдаёт firing rate | `IzhikevichMeanField`, `WilsonCowan`, `BrunelFokkerPlanck` |
+| Популяция | Динамика mean-field, выдаёт firing rate | `IzhikevichMeanField`, `WilsonCowan`, `BrunelFokkerPlanck`, `PhysioLIFPopulation` |
 | Синапс | Преобразует пресинаптическую частоту в ток постсинаптической популяции | `StaticSynapse`, `TsodyksMarkramSynapse`, `NMDASynapse`, `SecondOrderSynapse`, `CompositeSynapse` |
 | Генератор входа | Предвычисляет частоты внешнего сигнала | `SinusoidalGenerator`, `ConstantRateGenerator`, `VonMisesGenerator`, `PlaceFieldGenerator` |
 | Граф сети | Топология: кто с кем связан | `NetworkGraph`, `NetworkRNN` |

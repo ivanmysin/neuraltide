@@ -5,6 +5,8 @@ NeuralTide предоставляет несколько типов популя
 - **IzhikevichMeanField** — модель Ижикевича (mean-field)
 - **WilsonCowan** — модель Вильсона-Коуэна
 - **FokkerPlanckPopulation** — базовый класс для модели Фоккера-Планка
+- **BrunelFokkerPlanck** — ЛИФ в приближении Фоккера–Планка (Brunel 2000, безразмерный)
+- **PhysioLIFPopulation** — тот же FP-фрейм в физиологических (размерных) единицах
 - **InputPopulation** — псевдо-популяция для входных генераторов (deprecated)
 
 ---
@@ -246,7 +248,7 @@ state_size = [
 
 ### Концепция
 
-Модель описывает эволюцию распределения вероятностей потенциалов на дискретной сетке. Пользователь наследует класс и реализует `derivatives()` с дискретизованным оператором Фоккера-Планка.
+Модель описывает эволюцию распределения вероятностей потенциалов на дискретной сетке. Базовое ядро уже реализует консервативную схему `derivatives()` для состояний `[P, p_r, nu_buf]`. Подкласс обязан реализовать `_fp_coefficients()` (коэффициенты `alpha`, `beta`, `D`) и `get_initial_state()`; валидное начальное распределение можно построить через `_gaussian_initial_state(center, sigma)`.
 
 ### Конструктор
 
@@ -271,11 +273,28 @@ FokkerPlanckPopulation(
 
 ### Состояние
 
+Базовое ядро работает с тремя слотами; их формы и длину буфера задаёт подкласс:
+
 ```python
-state_size = [tf.TensorShape([1, grid_size])]  # P(V)
+state_size = [
+    tf.TensorShape([1, grid_size]),  # P(V)
+    tf.TensorShape([1, 1]),  # p_r
+    tf.TensorShape([1, n_delay]),  # nu_buf
+]
 ```
 
 ### Методы
+
+#### `_fp_coefficients(total_synaptic_input, dtype)`
+
+Обязательный hook подкласса. Возвращает `(alpha, beta, D)`: `alpha` формы
+`[B]`, скалярные `beta` и `D` для affine-дрейфа `beta * V - alpha`.
+
+#### `get_initial_state(batch_size=1)`
+
+Обязательный hook подкласса. Возвращает `[P, p_r, nu_buf]` с батч-осью.
+Для `P` можно использовать нормированную гауссиану
+`self._gaussian_initial_state(center, sigma)` с обнулённым узлом порога.
 
 #### `get_boundary_flux(P, dV)`
 
@@ -287,27 +306,50 @@ J_out = -D * dP/dV|_{V=V_threshold}
 
 ### Пример: создание собственной Fokker-Planck модели
 
+Минимальный подкласс без реинжекции; `D=1` соответствует коэффициенту,
+используемому унаследованным `get_firing_rate()`:
+
 ```python
 class LeakyIF(FokkerPlanckPopulation):
-    def __init__(self, n_units: int, dt: float, params: dict, **kwargs):
-        super().__init__(n_units=n_units, dt=dt, **kwargs)
+    def __init__(self, dt: float, grid_size: int = 100, **kwargs):
+        super().__init__(
+            n_units=1,
+            dt=dt,
+            grid_size=grid_size,
+            v_min=-5.0,
+            v_max=5.0,
+            **kwargs,
+        )
+        self.state_size = [
+            tf.TensorShape([1, grid_size]),
+            tf.TensorShape([1, 1]),
+            tf.TensorShape([1, 1]),
+        ]
+        self._n_sub, self._dt_sub = self._cfl_substepping(
+            dt, self.dV, D=1.0, beta=0.1, drift_span=self.v_max - self.v_min
+        )
 
-        self.v_reset = self._make_param(params, "v_reset")
-        self.v_thresh = self._make_param(params, "v_thresh")
-        self.tau_m = self._make_param(params, "tau_m")
+    def _fp_coefficients(self, total_synaptic_input, dtype):
+        alpha = total_synaptic_input["I_syn"][:, 0]
+        beta = tf.constant(0.1, dtype=dtype)
+        D = tf.constant(1.0, dtype=dtype)
+        return alpha, beta, D
 
-    def derivatives(self, state, total_synaptic_input):
-        P = state[0]
-        I_syn = total_synaptic_input["I_syn"]
+    def get_initial_state(self, batch_size=1):
+        dtype = neuraltide.config.get_dtype()
+        P = self._gaussian_initial_state(
+            center=tf.constant(0.0, dtype=dtype),
+            sigma=tf.constant(1.0, dtype=dtype),
+        )
+        P = tf.broadcast_to(P, [batch_size, self.grid_size])
+        return [
+            P,
+            tf.zeros([batch_size, 1], dtype=dtype),
+            tf.zeros([batch_size, 1], dtype=dtype),
+        ]
 
-        # Дискретизованный оператор Фоккера-Планка
-        # ... (реализация пользователя)
-
-        return [dPdt]
-
-    def get_firing_rate(self, state):
-        P = state[0]
-        return self.get_boundary_flux(P, self.dV)
+    def call(self, t, extra_inputs=None):
+        raise NotImplementedError
 ```
 
 ---
@@ -317,35 +359,26 @@ class LeakyIF(FokkerPlanckPopulation):
 **Файл**: `neuraltide/populations/brunel_fp.py`
 
 Готовая популяция ЛИФ-нейронов в приближении Фоккера–Планка по
-Brunel (2000), модель A (одинаковые нейроны), в **абсолютном
-физиологическом фрейме** (мВ). Уравнение для плотности распределения
-потенциалов `P(V, t)` на сетке `[V_reset, V_th]`:
+Brunel (2000), модель A (одинаковые нейроны). Уравнение для плотности
+распределения потенциалов `P(V, t)` на сетке `[v_min, v_theta]`:
 
 ```
-∂P/∂t = D · ∂²P/∂V² − ∂/∂V[a(V)·P]
-a(V)  = [−g_L (V − E_L) + I_syn(t) + I_inj
-         + g_nmda(t) · B(V) · (E_NMDA − V)] / C_m
-D     = σ_I² / (2 C_m²)
+τ_m · ∂P/∂t = (σ²/2) · ∂²P/∂V² + ∂/∂V[(V − μ)·P]
+
+μ(t)  = mu_0 + I_syn(t)     — синаптический ток добавляется к дрейфу
+σ²(t) = sigma_ext²          — параметр
 ```
 
-`g_nmda` — пре-блочная NMDA-проводимость из `NMDASynapse`
-(`total_synaptic_input["g_nmda"]`, мС/см²); `B(V)` — Mg-блок
-Jahr–Stevens, усредняемый по `P(V)` внутри FP-решателя.
-
-Единицы: V в мВ, C_m в мкФ/см², g_L в мС/см², I_syn и I_inj в
-мкА/см², σ_I в мкА/см². Абсолютный фрейм важен для потенциал-зависимых
-проводимостей: `B(V)` Mg-блока можно вычислять напрямую по V.
-
-Граничные условия: поглощающий порог `V_th` (частота разрядов — поток
-через порог, адвекция + диффузия), реинжекция потока `ν(t − τ_rp)` в
-`V_reset`, рефрактерная масса `p_r = ∫_{t−τ_rp}^{t} ν(u) du`.
+Граничные условия: поглощающий порог `v_theta` (частота разрядов —
+диффузионный поток через порог), реинжекция потока `ν(t − τ_rp)` в
+точке `v_reset`, рефрактерная масса `p_r = ∫_{t−τ_rp}^{t} ν(u) du`.
 Нормировка `∫P dV + p_r = 1` сохраняется схемой точно.
 
-Дискретизация: полностью неявная backward-Euler upwind
-конечно-объёмная схема; трёхдиагональная система решается внутри
-`derivatives`, которая возвращает эффективную производную шага. Схема
-безусловно устойчива и сохраняет массу/положительность. Используйте
-`EulerIntegrator` (Heun/RK4 с этой популяцией некорректны).
+Дискретизация: консервативная конечно-объёмная схема (диффузия —
+центральные разности, дрейф — против потока) с внутренним
+субшагиванием по Куранту и защитой от отрицательной плотности.
+Задержка `τ_rp` — кольцевой буфер из `τ_rp/dt` значений ν.
+Рекомендуются `EulerIntegrator`/`HeunIntegrator`.
 
 ### Конструктор
 
@@ -354,6 +387,7 @@ BrunelFokkerPlanck(
     dt: float,
     params: dict,
     grid_size: int = 300,
+    v_min: float = -100.0,
     **kwargs
 )
 ```
@@ -364,20 +398,12 @@ BrunelFokkerPlanck(
 
 | Параметр | Тип | Описание | Единицы |
 |----------|-----|-----------|---------|
-| `C_m` | float | Удельная ёмкость мембраны | мкФ/см² |
-| `g_L` | float | Проводимость утечки | мС/см² |
-| `E_L` | float | Потенциал утечки | мВ |
-| `V_th` | float | Порог | мВ |
-| `V_reset` | float | Потенциал сброса | мВ |
+| `tau_m` | float | Мембранная постоянная времени | мс |
+| `v_theta` | float | Пороговый потенциал | мВ |
+| `v_reset` | float | Потенциал сброса | мВ |
 | `tau_rp` | float | Рефрактерный период | мс |
-| `I_inj` | float | Тонический ток (необязательный, по умолчанию 0) | мкА/см² |
-| `sigma_I` | float | Амплитуда белого шума тока (по умолчанию 0.30) | мкА/см² |
-| `E_NMDA` | float | Реверс NMDA (по умолчанию 0) | мВ |
-| `Mg` | float | Концентрация Mg²⁺ (по умолчанию 1) | мМ |
-| `gamma_Mg` | float | Наклон Mg-блока (по умолчанию 0.062) | 1/мВ |
-
-Канонические значения: `C_m=1`, `g_L=0.1` (τ_m=10 мс),
-`E_L=V_reset=−60 мВ`, `V_th=−45 мВ`, `tau_rp=2 мс`.
+| `mu_0` | float | Средний дрейф в покое | мВ |
+| `sigma_ext` | float | Стандартное отклонение шума | мВ |
 
 ### Состояние
 
@@ -397,10 +423,165 @@ state_size = [
 
 ### Проверка
 
-Стационарная частота совпадает с уравнением (21) Brunel (2000) с
-точностью ~0.4% (сетка 250, режим над порогом); масса сохраняется до
-машинной точности (float64). Пример запуска —
-[`examples/example_06_brunel_fp.py`](../examples/example_06_brunel_fp.py).
+Стационарная частота совпадает с самосогласованным уравнением (21)
+Brunel (2000) с точностью ~0.2% (сетка 250, режим у порога);
+пример запуска — [`examples/example_06_brunel_fp.py`](../examples/example_06_brunel_fp.py).
+
+---
+
+## PhysioLIFPopulation
+
+**Файл**: `neuraltide/populations/physio_lif.py`
+
+Тот же FP-фрейм, что у `BrunelFokkerPlanck`, но в физиологических
+(размерных) единицах. Мембранная динамика популяции:
+
+```
+C_m · dV/dt = −g_L·(V − E_L) + I_inj + I_syn(t) + шум,
+```
+
+коэффициенты общего FP-ядра (τ_m = C_m/g_L):
+
+```
+α(t) = (g_L·E_L + I_inj + I_syn(t)) / C_m   [B]
+β    = g_L / C_m
+D    = sigma_I² / (2·C_m²)
+```
+
+Граничные условия, состояние `[P, p_r, nu_buf]` и дискретизация —
+общие с `BrunelFokkerPlanck`: поглощающий порог, реинжекция
+`ν(t − τ_rp)` в узел `V_reset`, рефрактерная масса `p_r`, нормировка
+`∫P dV + p_r = 1`, внутреннее CFL-субшагивание. `BrunelFokkerPlanck`
+использует параметризацию статьи (τ_m, mu_0, sigma_ext), а PhysioLIF —
+физиологические C_m, g_L, E_L, I_inj, sigma_I.
+
+У PhysioLIF число подшагов `n_sub` и их длина `h` пересчитываются на каждом
+шаге по актуальным параметрам, диффузии и максимальному полному дрейфу.
+В батч-прогоне это происходит независимо для каждого слота; завершённые
+слоты маскируются и не влияют на остальные. В grid-режиме в оценку дрейфа
+входит распределённый NMDA-ток.
+
+### Конструктор
+
+```python
+PhysioLIFPopulation(
+    dt: float,
+    params: dict,
+    grid_size: int = 300,
+    v_min: float | None = None,
+    name: str = "physio_lif",
+    nmda_mode: str = "mean",
+    **kwargs
+)
+```
+
+`v_min=None` (по умолчанию) — домен с запасом снизу (см. «Домен»):
+`v_min = min(V_reset, E_L) − 3·σ_V`.
+Один объект — одна FP-популяция (`n_units = 1`).
+
+### Параметры (params)
+
+| Параметр | Тип | Описание | Единицы |
+|----------|-----|-----------|---------|
+| `C_m` | float | Удельная ёмкость мембраны | uF/cm² |
+| `g_L` | float | Удельная проводимость утечки | mS/cm² |
+| `E_L` | float | Потенциал покоя | мВ |
+| `V_th` | float | Пороговый потенциал | мВ |
+| `V_reset` | float | Потенциал сброса | мВ |
+| `tau_rp` | float | Рефрактерный период | мс |
+| `I_inj` | float | Постоянный инжектируемый ток | uA/cm² |
+| `sigma_I` | float | Стандартное отклонение шумового тока | uA/cm² |
+| `E_NMDA` | float | Реверс NMDA, только grid; по умолчанию 0 | мВ |
+| `Mg` | float | Концентрация Mg, только grid; по умолчанию 1 | мМ |
+| `gamma_Mg` | float | Наклон Mg-блока, только grid; по умолчанию 0.062 | 1/мВ |
+
+Параметры задаются как сырые значения или dict
+`{'value', 'trainable', 'min', 'max'}`; типичный обучаемый кандидат —
+`I_inj` (ток в единицах площади, а не пикоамперы на нейрон).
+
+### Токи и режимы NMDA
+
+В обоих режимах суммарная проводимость `g_syn` не входит в утечку:
+`β = g_L/C_m`. Подключайте синапсы с согласованными единицами тока
+(mS/cm² · мВ = uA/cm²), например `StaticSynapse`, `TsodyksMarkramSynapse`
+или `NMDASynapse`.
+
+- `nmda_mode='mean'` (по умолчанию): в affine-дрейф входит полный `I_syn`.
+  `NMDASynapse` вычисляет Mg-блок по среднему потенциалу:
+  `I = g·B(v_mean)·(e_r − v_mean)`. Это current-only режим; канал
+  `g_nmda` в FP-дрейф не добавляется.
+- `nmda_mode='grid'`: сеть передаёт pre-block `g_nmda` и `I_nmda_mean`.
+  Средний NMDA-ток вычитается из affine-части (`I_other = I_syn −
+  I_nmda_mean`), а на каждой грани напряжения добавляется
+  `g_nmda·B(V)·(E_NMDA−V)/C_m`, где
+  `B(V) = 1 / (1 + (Mg/3.57)·exp(−gamma_Mg·V))`. Так NMDA учитывается
+  ровно один раз, а полный дрейф участвует в dynamic CFL.
+
+Grid-режим использует один population-wide Mg-закон: все входящие
+NMDA-проекции должны иметь эквивалентные `Mgb=Mg/3.57`,
+`av_nmda=gamma_Mg`, `v_ref=0`, `e_r_nmda=E_NMDA`. При разных законах
+используйте mean-режим. Подробности каналов — в
+[Синапсах](synapses.md#nmdasynapse).
+
+`v_mean` во всех режимах — среднее по активной (нерефрактерной) массе:
+`∫V·P(V)dV / ∫P(V)dV`; рефрактерная масса `p_r` в нормировку не входит.
+
+### Домен
+
+Домен по умолчанию — с запасом снизу:
+`v_min = min(V_reset, E_L) − 3·σ_V`, где
+`σ_V = sigma_I/√(2·g_L·C_m)` — стационарная дисперсия напряжения
+(эвристика ~99.7 %). `V_reset` — точка реинжекции, а не граница: шум
+и входы уводят `V` ниже `V_reset`, а при `E_L < V_reset` стационарная
+масса концентрируется около `V_ss ≈ E_L`; узкий домен `[V_reset, V_th]`
+теряет эту массу. Домен переопределяется явным `v_min`; при явном
+`v_min ≥ min(V_reset, E_L)` выдаётся UserWarning («сетка без запаса
+снизу»). Для near-threshold сверок с аналитикой широкий домен точнее
+(так настроены стационарные тесты пакета).
+
+### Стационарная частота
+
+Установившаяся частота сравнивается с
+[уравнением (21) Brunel (2000)](https://doi.org/10.1162/089976600300015511)
+после подстановки `μ → V_ss = E_L + I/g_L`, `σ → σ_I/√(g_L·C_m)`
+(= √2·σ_V), `τ_m = C_m/g_L`:
+
+```
+ν0 = [τ_rp + τ_m·√π · ∫_{y_r}^{y_th} erfcx(−u) du]⁻¹,   y = (V − μ)/σ
+```
+
+У Брюнеля `σ²` вдвое больше стационарной дисперсии OU
+(`σ_V² = D·τ_m` — ловушка №3 того же раздела); сверка надёжна не у
+самой границы порога (ловушка №4). Проверено: 0.107% (near-threshold,
+grid 250) и 3.937% (suprathreshold, grid 500). Готовый сценарий —
+[`examples/example_physio_lif.py`](../examples/example_physio_lif.py).
+
+### Интегратор
+
+Поддержаны split- и network-wide режимы с
+`EulerIntegrator`/`HeunIntegrator`; сдвиг буфера задержки `ν(t − τ_rp)`
+точен для Эйлера. BPTT и discrete adjoint работают в обоих режимах. Для
+network-wide действуют общие ограничения: `stability_loss == 0`, внешние
+входы фиксируются на шаге (zero-order hold), AdaptiveRK/IMEX/Exponential
+не поддерживают единый шаг, а RK4/Rosenbrock для этой FP-модели не
+предназначены. Dynamic CFL выполняется внутри `derivatives()` и не заменяет
+внешний интегратор.
+
+### Состояние
+
+```python
+state_size = [
+    tf.TensorShape([1, grid_size]),  # P(V)
+    tf.TensorShape([1, 1]),  # p_r
+    tf.TensorShape([1, tau_rp / dt]),  # буфер задержки ν
+]
+```
+
+### Observables
+
+```python
+{"firing_rate", "v_mean", "p_refractory"}  # частота в Гц, потенциал в мВ
+```
 
 ---
 

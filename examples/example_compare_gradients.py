@@ -4,19 +4,22 @@ Example: Compare gradients computed via BPTT vs Adjoint (discrete adjoint backwa
 This example demonstrates:
 1. Creating a network with trainable parameters
 2. Computing gradients via standard BPTT (tf.GradientTape over entire sequence)
-3. Computing gradients via discrete adjoint backward_pass (O(1) graph memory)
+3. Computing gradients via discrete adjoint backward_pass
 4. Comparing time, correctness, and memory footprint
 
 Key difference from BPTT:
   BPTT:    stores TF computational graph for all T steps simultaneously
-  Adjoint: stores states_sequence (plain tensors), rebuilds local graph one step at a time.
-           Peak vRAM grows as O(1) steps, not O(T).
+  Adjoint: stores T stacked states (O(T) state memory), rebuilds a local graph
+           one step at a time (O(1) local graphs/Python objects in T).
 """
 
 import gc
 import time
 import tracemalloc
 
+import matplotlib
+
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import tensorflow as tf
@@ -167,7 +170,7 @@ print("  Forward : stores states_sequence (plain tensors, no TF graph)")
 print("  Backward: one local GradientTape per step, deleted after each step")
 print("=" * 60)
 
-solver = AdjointSolver(network, network._integrator, use_analytical_adjoint=False)
+solver = AdjointSolver(network, network._integrator)
 
 
 def run_adjoint():
@@ -220,9 +223,15 @@ for v, bg, ag in zip(network.trainable_variables, bptt_grads, adj_grads):
     max_rel_diff = max(max_rel_diff, rel_diff)
     print(f"  {v.name:<18} {abs_diff:>15.2e} {rel_diff:>9.4f}%")
 
+gradients_match = all(
+    np.allclose(bg.numpy(), ag.numpy(), rtol=1e-4, atol=1e-5)
+    for bg, ag in zip(bptt_grads, adj_grads)
+    if bg is not None and ag is not None
+)
+
 print()
 print(f"  Max absolute gradient difference : {max_abs_diff:.2e}")
-print(f"  Max relative gradient difference : {max_rel_diff:.4f}%")
+print(f"  Max relative gradient difference : {max_rel_diff:.2e}%")
 print()
 print(f"  BPTT time        : {bptt_time:.3f}s")
 print(f"  Adjoint time     : {adj_time:.3f}s")
@@ -233,8 +242,8 @@ print(f"  Adjoint peak RAM : {adj_peak_ram:.1f} MB")
 ram_ratio = adj_peak_ram / (bptt_peak_ram + 1e-9)
 print(f"  RAM ratio        : {ram_ratio:.2f}x  (Adjoint / BPTT)")
 print()
-if max_abs_diff < 1e-3:
-    print("  [OK] Gradients match (|diff| < 1e-3)")
+if gradients_match:
+    print("  [OK] Gradients match (np.allclose, rtol=1e-4, atol=1e-5)")
 else:
     print(f"  [WARN] Large gradient difference: {max_abs_diff:.2e}")
 
@@ -354,11 +363,12 @@ print(
 )
 print()
 print(
-    f"  Max gradient diff: {max_abs_diff:.2e}  "
-    f"({'MATCH' if max_abs_diff < 1e-3 else 'MISMATCH'})"
+    f"  Max gradient diff: {max_abs_diff:.2e}  ({'MATCH' if gradients_match else 'MISMATCH'})"
 )
 print()
 print("  Memory note:")
 print("    BPTT stores the full TF computational graph (scales with T).")
-print("    Adjoint stores states_sequence (plain tensors) + one local step graph.")
-print("    On GPU the vRAM difference is significant for large T.")
+print("    Adjoint stores T stacked states (O(T) state memory).")
+print("    Its local backward graphs/Python objects are O(1) in T.")
+print("    Compare measured memory on the target device; neither method is")
+print("    O(1) in total state memory.")

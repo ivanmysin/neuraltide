@@ -244,8 +244,8 @@ class MSLELoss(_TrajectoryLoss):
 
 class StabilityPenalty(BaseLoss):
     """
-    Штраф за численную нестабильность.
-    Возвращает predictions.stability_loss.
+    Возвращает predictions.stability_loss — оценку локальной ошибки
+    интегрирования в split-режиме. В network-режиме она равна нулю.
     """
 
     def __call__(self, predictions: NetworkOutput, model: NetworkRNN) -> TensorType:

@@ -10,7 +10,7 @@ NeuralTide — Python-библиотека для дифференцируемо
 
 ## Возможности
 
-- **Популяционные модели**: Izhikevich mean-field, Wilson–Cowan (rate model), Fokker–Planck (Brunel 2000, модель A)
+- **Популяционные модели**: Izhikevich mean-field, Wilson–Cowan (rate model), Fokker–Planck (Brunel 2000, модель A, и PhysioLIF в физиологических единицах)
 - **Синаптическая динамика**: Tsodyks–Markram (STP), NMDA с Mg²⁺ блоком, SecondOrder (двойная экспонента), статические и композитные синапсы
 - **Входные генераторы**: Sinusoidal, ConstantRate, VonMises, PlaceField (клетки места с фазовой прецессией)
 - **Интеграторы**: Euler, Heun, RK4; режимы split и network-wide для связанной сети
@@ -79,7 +79,7 @@ pip install -e "."
 
 - Python >= 3.12
 - TensorFlow >= 2.16
-- NumPy >= 1.26
+- NumPy >= 1.26, < 2.6
 - SciPy >= 1.15 (обязательная зависимость: локальные оптимизаторы и
   стратегии калибровки, спектральные вычисления FIM; генераторы входов
   её не используют)

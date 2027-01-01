@@ -10,7 +10,16 @@
     внутри аккумулятора из φ, поэтому их касательная распространяется сама;
 - residual_jacobian(problem, phi, *, force, max_params) — полный якобиан
     невязок по столбцам через 1 общую оценку невязок и n JVP-прогонов
-    без повторного счёта невязок (DTO JacobianResult, n+1 прямых прогонов);
+    без повторного счёта невязок (DTO JacobianResult, n+1 прямых прогонов).
+    При оценке стоимости n·T·B >= _JACOBIAN_COST_WARN_THRESHOLD поднимается
+    UserWarning с рекомендацией residual_jacobian_fd (forward-mode валиден,
+    но на больших задачах практически непригоден по скорости — см. калибровку
+    у константы и tests/crashers/repro_jacobian.py);
+- residual_jacobian_fd(problem, phi, *, rel_step, param_chunks) — тот же
+    якобиан центральными конечными разностями через problem.residual
+    (2n+1 прямых прогонов, без forwardprop и тангентов на шагах скана;
+    method='fd') — устойчивая альтернатива forward-варианту на больших
+    задачах; param_chunks разбивает параметры на группы для контроля памяти;
 - value_and_gradient_checkpointed(problem, phi, segment_length) — сегментный
     прогон с переносом final_state и gradient checkpointing: сначала
     пробуется tf.recompute_grad, при недоступности/некорректном градиенте
@@ -39,6 +48,7 @@ non-trainable записи реестра вне вектора φ и в чув�
 
 import time
 import tracemalloc
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -62,6 +72,7 @@ __all__ = [
     "CheckpointedGradient",
     "TruncatedResult",
     "residual_jacobian",
+    "residual_jacobian_fd",
     "residual_jvp",
     "truncated_bptt",
     "value_and_gradient_checkpointed",
@@ -215,6 +226,17 @@ def _segment_loss(
 # Forward sensitivities: JVP и якобиан невязок
 # ---------------------------------------------------------------------------
 
+# Порог предупреждения о стоимости residual_jacobian, в единицах n·T·B
+# (число параметров × шагов горизонта × батч). Калибровка замерами
+# (CPU, float64, eager; small/medium — task-4, эскалация — task-1(c)):
+#   n=3,   T=50,  B=1  → 150 ед.    → 1.5 с   (~10 мс/ед. с разогревом)
+#   n=15,  T=200, B=1  → 3·10³ ед.  → 11.8 с  (~4 мс/ед. установившееся)
+#   n=142, T=1000, B=4 → 5.68·10⁵ ед. → >1 ч (TIMEOUT; ~6+ мс/ед.)
+# Т.е. wall ≈ (4…10 мс) · n·T·B; 10⁴ единиц — это уже 40–100 с ожидания.
+# Метод при этом валиден (small-конфигурации работают штатно), поэтому
+# превышение — UserWarning с рекомендацией FD, а не ValueError.
+_JACOBIAN_COST_WARN_THRESHOLD = 10_000
+
 
 def _forward_jvp_only(
     problem: CalibrationProblem,
@@ -365,6 +387,11 @@ def residual_jacobian(
         force: явно разрешить n > max_params.
         max_params: порог числа параметров без force.
 
+    Предупреждение о стоимости: при n·T·B >= _JACOBIAN_COST_WARN_THRESHOLD
+        поднимается UserWarning (один раз на вызов) с рекомендацией
+        residual_jacobian_fd — метод валиден, но ожидаемое время
+        построения — десятки секунд и более (калибровка у константы).
+
     Returns:
         JacobianResult с J [n_residuals, size], r, loss = 0.5·||r||²,
         phi, n_forward (дельта счётчика задачи), wall_time, method='forward'
@@ -383,6 +410,26 @@ def residual_jacobian(
             "scipy.optimize.least_squares, ≈2n прогонов без forwardprop), "
             "adjoint-градиент для скалярной потери, или force=True для "
             "явного запуска."
+        )
+    T = int(problem.t_sequence.shape[1])
+    B = int(problem.t_sequence.shape[0])
+    cost = n * T * B
+    if cost >= _JACOBIAN_COST_WARN_THRESHOLD:
+        warnings.warn(
+            f"residual_jacobian: оценка стоимости n·T·B = {cost} "
+            f"(n={n}, T={T}, B={B}) достигает порога "
+            f"{_JACOBIAN_COST_WARN_THRESHOLD} — ожидаемое время построения "
+            "порядка десятков секунд и более (~4–10 мс на единицу n·T·B "
+            "на CPU, float64, eager). Forward-JVP держит тангенты на каждом "
+            "шаге скана, поэтому на больших задачах практически непригоден "
+            "по скорости. Альтернативы: residual_jacobian_fd (центральные "
+            "разности, 2n прогонов через problem.residual, без forwardprop "
+            "и тангентов), блочный JVP по группам направлений, или "
+            "adjoint-градиент для скалярной потери. Калибровка/эскалация: "
+            "tests/crashers/repro_jacobian.py (142 параметра, T=1000, B=4 "
+            "— >1 ч). Метод валиден — это предупреждение, а не запрет.",
+            UserWarning,
+            stacklevel=2,
         )
 
     dtype = neuraltide.config.get_dtype()
@@ -417,6 +464,125 @@ def residual_jacobian(
         n_forward=problem.n_forward - n_forward0,
         wall_time=elapsed,
         method="forward",
+        likelihood_scale=scale,
+    )
+
+
+def _fd_step(phi_np: np.ndarray, rel_step: float | None) -> np.ndarray:
+    """Пошаговые смещения h_i центральных разностей (абсолютные значения)."""
+    if rel_step is not None:
+        rel_step = float(rel_step)
+        if rel_step <= 0.0:
+            raise ValueError(
+                f"residual_jacobian_fd: rel_step must be > 0, got {rel_step}."
+            )
+        return rel_step * np.maximum(np.abs(phi_np), 1.0)
+    default = 1e-5 if neuraltide.config.get_dtype() == tf.float64 else 1e-3
+    return np.full(phi_np.shape, default, dtype=np.float64)
+
+
+def _fd_chunks(
+    param_chunks: int | Sequence[Sequence[int]] | None, n: int
+) -> list[list[int]]:
+    """Нормализация param_chunks в список групп индексов, покрывающий 0..n-1."""
+    if param_chunks is None:
+        return [list(range(n))]
+    if isinstance(param_chunks, int):
+        size = int(param_chunks)
+        if size < 1:
+            raise ValueError(
+                f"residual_jacobian_fd: param_chunks (int) must be >= 1, got {size}."
+            )
+        return [list(range(i, min(i + size, n))) for i in range(0, n, size)]
+    chunks = [list(map(int, c)) for c in param_chunks]
+    flat = [i for c in chunks for i in c]
+    if sorted(flat) != list(range(n)) or len(flat) != n:
+        raise ValueError(
+            f"residual_jacobian_fd: param_chunks must partition "
+            f"0..{n - 1} exactly (each index once), got {chunks}."
+        )
+    return chunks
+
+
+def residual_jacobian_fd(
+    problem: CalibrationProblem,
+    phi: Any | None,
+    *,
+    rel_step: float | None = None,
+    param_chunks: int | Sequence[Sequence[int]] | None = None,
+) -> JacobianResult:
+    """
+    Якобиан невязок центральными конечными разностями (DTO JacobianResult).
+
+    Устойчивая альтернатива residual_jacobian для задач, где forward-JVP
+    непригоден по скорости (предупреждение residual_jacobian при
+    n·T·B >= _JACOBIAN_COST_WARN_THRESHOLD): FD не держит тангенты на
+    шагах скана, каждая оценка невязок — независимый прямой прогон через
+    problem.residual, поэтому память и время растут линейно и предсказуемо.
+
+    Столбцы J[:, i] = (r(φ + h_i·e_i) − r(φ − h_i·e_i)) / (2·h_i).
+    Шаг h dtype-aware (float64: 1e-5, float32: 1e-3) или задаётся через
+    rel_step как h_i = rel_step · max(|φ_i|, 1). Точность FD приближённая
+    (погрешность усекания O(h²)); на малой задаче в float64 forward-якобиан
+    и FD согласованы до ~1e-4 (см. tests/unit/test_sensitivities.py).
+
+    Args:
+        problem: CalibrationProblem с residual-objective.
+        phi: точка оценки (None — текущие значения модели; для
+            пространств с tensor-записями phi=None недоступен — см.
+            контракт CalibrationProblem.pack).
+        rel_step: относительный шаг разностей (None — dtype-aware
+            абсолютный шаг по умолчанию).
+        param_chunks: разбивка индексов параметров на группы: None —
+            все сразу, int — размер группы, последовательность групп —
+            явный список индексов. Группы обрабатываются последовательно
+            (контроль пиковой памяти на больших n); результат не зависит
+            от разбивки.
+
+    Returns:
+        JacobianResult с J [n_residuals, size], r, loss = 0.5·||r||²,
+        phi, n_forward (2n+1 прямых прогонов: оценка в точке + 2n
+        разностных), wall_time, method='fd' и likelihood_scale — как у
+        residual_jacobian (единый контракт DTO).
+
+    Счётчики: n_forward увеличивается на 2n+1 (через problem.residual);
+        wall_time дополняется длительностью вызова.
+    """
+    phi_np = np.asarray(problem.pack(phi), dtype=np.float64)
+    n = int(phi_np.shape[0])
+    h = _fd_step(phi_np, rel_step)
+    chunks = _fd_chunks(param_chunks, n)
+
+    t0 = time.perf_counter()
+    n_forward0 = problem.n_forward
+
+    # Невязки в точке (+1 n_forward; при phi != None переводит модель
+    # в θ = unpack(phi), как problem.residual).
+    r = np.asarray(problem.residual(phi_np), dtype=np.float64)
+
+    J = np.zeros((r.shape[0], n), dtype=np.float64)
+    for chunk in chunks:
+        for i in chunk:
+            e = np.zeros(n, dtype=np.float64)
+            e[i] = h[i]
+            r_plus = np.asarray(problem.residual(phi_np + e), dtype=np.float64)
+            r_minus = np.asarray(problem.residual(phi_np - e), dtype=np.float64)
+            J[:, i] = (r_plus - r_minus) / (2.0 * h[i])
+
+    elapsed = time.perf_counter() - t0
+    problem._counters["wall_time"] += elapsed
+    loss = 0.5 * float(r @ r)
+    scale = likelihood_row_scale(problem)
+    if scale is not None and scale.shape[0] != r.shape[0]:
+        scale = None  # предсказания другой формы, чем target: множители неизвестны
+    return JacobianResult(
+        J=J,
+        r=r,
+        loss=loss,
+        phi=phi_np,
+        n_forward=problem.n_forward - n_forward0,
+        wall_time=elapsed,
+        method="fd",
         likelihood_scale=scale,
     )
 

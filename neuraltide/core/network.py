@@ -6,7 +6,7 @@ import tensorflow as tf
 import neuraltide
 import neuraltide.config
 from neuraltide.core.base import PopulationModel, SynapseModel
-from neuraltide.core.types import StateList, TensorType
+from neuraltide.core.types import StateList, TensorType, zero_width_inputs
 from neuraltide.integrators.base import BaseIntegrator
 
 
@@ -227,7 +227,10 @@ class NetworkGraph:
 
         Returns:
             Tensor[batch, T, total_input_units] — сконкатенированный
-            в порядке declare_input().
+            в порядке declare_input(). При отсутствии объявленных
+            входов (пустой input_dict) возвращает нулевой тензор
+            [1, 1, 0] — заглушку, эквивалентную inputs=None в call()
+            при batch=1.
         """
         parts = []
         for name in self._input_names:
@@ -242,6 +245,8 @@ class NetworkGraph:
                     f"Input '{name}': last dim is {t.shape[-1]}, expected {expected}"
                 )
             parts.append(t)
+        if not parts:
+            return tf.zeros([1, 1, 0], dtype=neuraltide.config.get_dtype())
         return tf.concat(parts, axis=-1)
 
 
@@ -327,8 +332,10 @@ class _JointNetworkRHS:
            pre_rate, post_v); current = model.compute_current(syn_state,
            pre_rate, post_v).
         4. Токи всех синапсов аккумулируются в syn_I/syn_g целевых
-           популяций.
-        5. dpop = pop.derivatives(pop_state, {'I_syn', 'g_syn'}).
+           популяций; NMDA-каналы g_nmda/I_nmda_mean суммируются отдельно
+           с нулевыми defaults для не-NMDA синапсов.
+        5. dpop = pop.derivatives(pop_state, {'I_syn', 'g_syn', 'g_nmda',
+           'I_nmda_mean'}).
 
     Возвращает плоские списки производных в кэшированном порядке
     (популяции, затем синапсы). Блоки моделей без динамики
@@ -377,14 +384,14 @@ class _JointNetworkRHS:
         # Инициализация синаптических токов для динамических популяций
         syn_I: dict[str, TensorType] = {}
         syn_g: dict[str, TensorType] = {}
-        # Pre-block NMDA conductance (mS/cm^2), used by populations that
-        # average B(V) over their own P(V) instead of B(<V>).
-        syn_nmda: dict[str, TensorType] = {}
+        syn_g_nmda: dict[str, TensorType] = {}
+        syn_I_nmda_mean: dict[str, TensorType] = {}
         for name in graph.dynamic_population_names:
             n = graph._populations[name].n_units
             syn_I[name] = tf.zeros([batch, n], dtype=dtype)
             syn_g[name] = tf.zeros([batch, n], dtype=dtype)
-            syn_nmda[name] = tf.zeros([batch, n], dtype=dtype)
+            syn_g_nmda[name] = tf.zeros([batch, n], dtype=dtype)
+            syn_I_nmda_mean[name] = tf.zeros([batch, n], dtype=dtype)
 
         # Кэширование firing_rates и observables для каждой популяции
         cached_rates: dict[str, TensorType] = {}
@@ -416,20 +423,23 @@ class _JointNetworkRHS:
             current_dict = entry.model.compute_current(syn_state, pre_rate, post_v)
             syn_I[entry.tgt] = syn_I[entry.tgt] + current_dict["I_syn"]
             syn_g[entry.tgt] = syn_g[entry.tgt] + current_dict["g_syn"]
-            if "g_nmda" in current_dict:
-                syn_nmda[entry.tgt] = (
-                    syn_nmda[entry.tgt] + current_dict["g_nmda"]
-                )
+            syn_g_nmda[entry.tgt] = syn_g_nmda[entry.tgt] + current_dict.get(
+                "g_nmda", 0.0
+            )
+            syn_I_nmda_mean[entry.tgt] = syn_I_nmda_mean[entry.tgt] + current_dict.get(
+                "I_nmda_mean", 0.0
+            )
 
         # Производные популяций по суммарному синаптическому входу
         dpop_flat: StateList = []
         for name, pop, _ in graph._pop_info_cache:
             pop_state = pop_states_dict[name]
             total_syn = {
-            "I_syn": syn_I[name],
-            "g_syn": syn_g[name],
-            "g_nmda": syn_nmda[name],
-        }
+                "I_syn": syn_I[name],
+                "g_syn": syn_g[name],
+                "g_nmda": syn_g_nmda[name],
+                "I_nmda_mean": syn_I_nmda_mean[name],
+            }
             dpop = pop.derivatives(pop_state, total_syn)
             dpop_flat.extend(dpop)
 
@@ -446,7 +456,7 @@ def _step_fn(
     integration_mode: str = "split",
 ) -> tuple[StateList, StateList, TensorType]:
     """
-    Один шаг симуляции сети. Используется с tf.scan.
+    Один шаг симуляции сети. Вызывается из tf.while_loop с TensorArray.
 
     Args:
         states: (pop_states, syn_states, stability_error) - текущие состояния
@@ -506,12 +516,14 @@ def _step_fn(
     # Инициализация синаптических токов для динамических популяций
     syn_I: dict[str, TensorType] = {}
     syn_g: dict[str, TensorType] = {}
-    syn_nmda: dict[str, TensorType] = {}
+    syn_g_nmda: dict[str, TensorType] = {}
+    syn_I_nmda_mean: dict[str, TensorType] = {}
     for name in graph.dynamic_population_names:
         n = graph._populations[name].n_units
         syn_I[name] = tf.zeros([batch, n], dtype=dtype)
         syn_g[name] = tf.zeros([batch, n], dtype=dtype)
-        syn_nmda[name] = tf.zeros([batch, n], dtype=dtype)
+        syn_g_nmda[name] = tf.zeros([batch, n], dtype=dtype)
+        syn_I_nmda_mean[name] = tf.zeros([batch, n], dtype=dtype)
 
     # Кэширование firing_rates и observables для каждой популяции (T1)
     # Вычисляем один раз, а не на каждый синапс
@@ -549,10 +561,10 @@ def _step_fn(
 
         syn_I[entry.tgt] = syn_I[entry.tgt] + current_dict["I_syn"]
         syn_g[entry.tgt] = syn_g[entry.tgt] + current_dict["g_syn"]
-        if "g_nmda" in current_dict:
-            syn_nmda[entry.tgt] = (
-                syn_nmda[entry.tgt] + current_dict["g_nmda"]
-            )
+        syn_g_nmda[entry.tgt] = syn_g_nmda[entry.tgt] + current_dict.get("g_nmda", 0.0)
+        syn_I_nmda_mean[entry.tgt] = syn_I_nmda_mean[entry.tgt] + current_dict.get(
+            "I_nmda_mean", 0.0
+        )
         syn_states_dict[syn_name] = new_syn_state
 
     # Интегрирование популяций
@@ -564,7 +576,8 @@ def _step_fn(
         total_syn = {
             "I_syn": syn_I[name],
             "g_syn": syn_g[name],
-            "g_nmda": syn_nmda[name],
+            "g_nmda": syn_g_nmda[name],
+            "I_nmda_mean": syn_I_nmda_mean[name],
         }
         new_pop_state, local_err = integrator.step(pop, pop_state, total_syn)
         new_pop_states_list.extend(new_pop_state)
@@ -613,7 +626,7 @@ class NetworkOutput(
 
 class NetworkRNN(tf.keras.layers.Layer):
     """
-    Симуляция сети на временно́й оси через tf.scan.
+    Симуляция сети на временно́й оси через tf.while_loop и TensorArray.
 
     Использует пошаговое интегрирование для каждого временного шага,
     что позволяет избежать проблем с variable scoping в Keras RNN.
@@ -631,12 +644,20 @@ class NetworkRNN(tf.keras.layers.Layer):
     Графовое ядро скана закреплено сигнатурами: self._scan_compiled
     (tf.function с input_signature) строится в _build() и не
     ретрейсится при смене длины T и батча B (батч-оси сигнатур —
-    динамические). Публичный call() — eager-обёртка: нормализует ранг
+    динамические). Вызовы из XLA-компилируемых градиентных контекстов
+    (compiled-ядро задач калибровки/Trainer с jit_compile=True) идут
+    через отдельный изолированный инстанс той же реализации
+    (_get_xla_scan_function, выбирается в call через _xla_scan=True), чтобы
+    градиентные кэши XLA и non-jit трассировок одной сети не пересекались
+    (иначе TF 2.21: InvalidArgumentError «BroadcastGradientArgs must be
+    a compile-time constant» в while_grad — см.
+    tests/crashers/repro_xla_interference.py). Публичный call() — eager-обёртка: нормализует ранг
     t_sequence, материализует inputs=None и initial_state=None
     (per-sample состояние broadcast'ится на B) до входа в скомпилированное
     ядро. Поддержан произвольный batch B ≥ 1: состояния [B, n], токи
     [B, n_post]; батч-прогон эквивалентен B индивидуальным прогонам с
-    одинаковым протоколом.
+    общей длиной T и шириной входных каналов (значения входов и начальных
+    состояний могут различаться по слотам).
 
     Args:
         jit_compile: если True, скан компилируется через XLA
@@ -749,6 +770,22 @@ class NetworkRNN(tf.keras.layers.Layer):
 
         self._cached_trainable_vars = self._collect_trainable_vars()
         self._scan_compiled = self._make_scan_function()
+        self._xla_scan_compiled = None
+
+    def _scan_signature(self) -> list:
+        """input_signature графового ядра скана (общая для всех инстансов).
+
+        Порядок элементов — как у параметров _scan_forward_states
+        (t_sequence, init_pop, init_syn, inputs). Батч-ось всех тензоров —
+        None (произвольное B).
+        """
+        dtype = neuraltide.config.get_dtype()
+        return [
+            tf.TensorSpec([None, None, 1], dtype=dtype),
+            tuple(tf.TensorSpec(s, dtype=dtype) for s in self._pop_state_elem_shapes),
+            tuple(tf.TensorSpec(s, dtype=dtype) for s in self._syn_state_elem_shapes),
+            tf.TensorSpec([None, None, self._graph.total_input_units], dtype=dtype),
+        ]
 
     def _make_scan_function(self):
         """Строит скомпилированное графовое ядро скана.
@@ -760,21 +797,47 @@ class NetworkRNN(tf.keras.layers.Layer):
         dtype фиксируется на момент построения сети: при смене global
         dtype нужен новый экземпляр сети (существующий контракт).
         """
-        dtype = neuraltide.config.get_dtype()
-        self._scan_dtype = dtype
-        # Порядок элементов — как у параметров _scan_forward_states
-        # (t_sequence, init_pop, init_syn, inputs).
-        input_signature = [
-            tf.TensorSpec([None, None, 1], dtype=dtype),
-            tuple(tf.TensorSpec(s, dtype=dtype) for s in self._pop_state_elem_shapes),
-            tuple(tf.TensorSpec(s, dtype=dtype) for s in self._syn_state_elem_shapes),
-            tf.TensorSpec([None, None, self._graph.total_input_units], dtype=dtype),
-        ]
+        self._scan_dtype = neuraltide.config.get_dtype()
         return tf.function(
             self._scan_forward_impl,
-            input_signature=input_signature,
+            input_signature=self._scan_signature(),
             jit_compile=self._jit_compile,
         )
+
+    def _get_xla_scan_function(self):
+        """Лениво строит отдельный tf.function-инстанс скана для вызовов
+        из XLA-компилируемых градиентных контекстов (compiled-ядро задач
+        калибровки и Trainer с jit_compile=True) поверх той же
+        _scan_forward_impl и той же input_signature (jit_compile=False —
+        зеркало рабочего сценария независимых сетей, см.
+        benchmarks/g1_calibration_xla.py).
+
+        Зачем: на TF 2.21 while_grad-узел, созданный non-XLA трассировкой
+        общего _scan_compiled, регистрируется в функциональной библиотеке
+        инстанса и попадает в XLA-компиляцию градиента той же сети —
+        InvalidArgumentError «BroadcastGradientArgs must be a compile-time
+        constant» в while_grad (см. tests/crashers/repro_xla_interference.py).
+        Отдельный инстанс не делит градиентные кэши с non-jit трассировками.
+        """
+        if self._xla_scan_compiled is None:
+            self._xla_scan_compiled = tf.function(
+                self._scan_forward_impl,
+                input_signature=self._scan_signature(),
+                jit_compile=False,
+            )
+        return self._xla_scan_compiled
+
+    def _select_scan_function(self, xla_context: bool):
+        """Выбор tf.function-инстанса скана для вызова.
+
+        xla_context=True (вызов из XLA-компилируемого градиентного
+        контекста): изолированный инстанс — но только если сам скан сети
+        не построен с jit_compile=True (jit-инстанс уже обособлен
+        конструкцией сети). Иначе — основной _scan_compiled.
+        """
+        if xla_context and not self._jit_compile:
+            return self._get_xla_scan_function()
+        return self._scan_compiled
 
     def _collect_trainable_vars(self) -> list[tf.Variable]:
         vars_ = list(super().trainable_variables)
@@ -812,10 +875,7 @@ class NetworkRNN(tf.keras.layers.Layer):
         сигнатуры.
         """
         if inputs is None:
-            inputs = tf.zeros(
-                [tf.shape(t_sequence)[0], tf.shape(t_sequence)[1], 0],
-                dtype=self._scan_dtype,
-            )
+            inputs = zero_width_inputs(t_sequence, self._scan_dtype)
         return self._scan_compiled(t_sequence, init_pop, init_syn, inputs)
 
     def _scan_forward_impl(
@@ -949,9 +1009,7 @@ class NetworkRNN(tf.keras.layers.Layer):
         all_rates = {}
         for name in self._graph.dynamic_population_names:
             start, count = self.pop_state_offsets[name]
-            stacked_state = [
-                all_pop_stacked[start + k] for k in range(count)
-            ]
+            stacked_state = [all_pop_stacked[start + k] for k in range(count)]
             pop = self._graph._populations[name]
             rate = pop.get_firing_rate(stacked_state)
             all_rates[name] = tf.transpose(rate, [1, 0, 2])
@@ -981,6 +1039,7 @@ class NetworkRNN(tf.keras.layers.Layer):
         chunk_length: int | None = None,
         chunk_grad: str = "checkpointed",
         return_rates: bool = True,
+        _xla_scan: bool = False,
     ) -> NetworkOutput:
         """
         Симулирует сеть на протяжении временно́й последовательности.
@@ -994,12 +1053,13 @@ class NetworkRNN(tf.keras.layers.Layer):
 
         Поддерживается произвольный batch B ≥ 1 (состояния [B, n], токи
         [B, n]): один батч-прогон эквивалентен B индивидуальным прогонам
-        с одинаковым протоколом; initial_state=None broadcast'ит
-        per-sample начальное состояние сети на все слоты батча. Все слоты
-        батча исполняют один и тот же протокол (t_sequence/inputs одни
-        на всех). InputPopulation внутри полного скана не поддержан.
+        с общей длиной протокола и шириной входов; initial_state=None
+        broadcast'ит per-sample начальное состояние сети на все слоты батча. Длина T и
+        ширина входных каналов общие для всех слотов; значения
+        t_sequence/inputs и начальные состояния могут различаться.
+        InputPopulation внутри полного скана не поддержан.
 
-        Чанкинг длинных протоколов (chunk_length != None) — этап 4:
+        Чанкинг длинных протоколов (chunk_length != None):
         горизонт T разбивается на ceil(T/chunk_length) сегментов, каждый
         прогоняется ПЕРЕИСПОЛЬЗОВАНИЕМ того же self._scan_compiled на срезе
         [kL:(k+1)L] с начальным состоянием = carry (final_state предыдущего
@@ -1049,10 +1109,21 @@ class NetworkRNN(tf.keras.layers.Layer):
                 градиента между сегментами (см. раздел про чанкинг).
             return_rates: False — не конкатенировать firing_rates
                 (пустой dict; predict-only, экономия памяти).
+            _xla_scan: внутренний флаг для вызовов из XLA-компилируемых
+                градиентных контекстов (compiled-ядро задач калибровки и
+                Trainer с jit_compile=True ставят его сами). True —
+                прогон идёт через отдельный изолированный tf.function-
+                инстанс скана, чтобы градиентные кэши не делились с
+                non-jit трассировками той же сети (иначе на TF 2.21
+                XLA-компиляция градиента падает с InvalidArgumentError
+                «BroadcastGradientArgs must be a compile-time constant»;
+                см. _get_xla_scan_function и
+                tests/crashers/repro_xla_interference.py).
 
         Returns:
             NetworkOutput с firing_rates, final_state и stability_loss.
         """
+        scan_fn = self._select_scan_function(_xla_scan)
         if chunk_length is not None:
             return self._call_chunked(
                 t_sequence,
@@ -1061,11 +1132,12 @@ class NetworkRNN(tf.keras.layers.Layer):
                 chunk_length=chunk_length,
                 chunk_grad=chunk_grad,
                 return_rates=return_rates,
+                scan_fn=scan_fn,
             )
         t_sequence, inputs, init_pop, init_syn = self._normalized_call_args(
             t_sequence, inputs, initial_state
         )
-        all_rates, stability_loss, final_pop, final_syn, _, _ = self._scan_compiled(
+        all_rates, stability_loss, final_pop, final_syn, _, _ = scan_fn(
             t_sequence, init_pop, init_syn, inputs
         )
 
@@ -1092,7 +1164,6 @@ class NetworkRNN(tf.keras.layers.Layer):
             t_sequence = tf.cast(t_sequence, self._scan_dtype)
 
         batch = tf.shape(t_sequence)[0]
-        T = tf.shape(t_sequence)[1]
         if inputs is None:
             if self._graph.total_input_units > 0:
                 raise ValueError(
@@ -1100,7 +1171,7 @@ class NetworkRNN(tf.keras.layers.Layer):
                     f"declared inputs ({self._graph._input_names}) "
                     f"but no inputs provided."
                 )
-            inputs = tf.zeros([batch, T, 0], dtype=self._scan_dtype)
+            inputs = zero_width_inputs(t_sequence, self._scan_dtype)
         else:
             expected_last = self._graph.total_input_units
             if inputs.shape[-1] != expected_last:
@@ -1189,7 +1260,7 @@ class NetworkRNN(tf.keras.layers.Layer):
             init_syn = tuple(init_syn)
         return t_sequence, inputs, init_pop, init_syn
 
-    def _checkpointed_segment(self, t_k, inputs_k, carry_pop, carry_syn):
+    def _checkpointed_segment(self, t_k, inputs_k, carry_pop, carry_syn, scan):
         """Сегментный прогон с checkpointed-градиентом (tf.custom_gradient).
 
         Прямой проход — один вызов скана; при backward сегмент
@@ -1207,11 +1278,15 @@ class NetworkRNN(tf.keras.layers.Layer):
         Returns:
             Плоский кортеж: (rates популяций в кэшированном порядке...,
             stability_loss, new_pop..., new_syn...).
+
+        Args:
+            scan: tf.function-инстанс скана для прямого и пересчитываемого
+                проходов (основной или изолированный — см.
+                _select_scan_function).
         """
         n_pop = len(carry_pop)
         n_syn = len(carry_syn)
         pop_names = self._graph.dynamic_population_names
-        scan = self._scan_compiled
 
         @tf.custom_gradient
         def _seg(*flat):
@@ -1268,8 +1343,11 @@ class NetworkRNN(tf.keras.layers.Layer):
         chunk_length=None,
         chunk_grad="checkpointed",
         return_rates=True,
+        scan_fn=None,
     ):
         """Чанкованный прогон: разбиение на сегменты + carry (см. call)."""
+        if scan_fn is None:
+            scan_fn = self._scan_compiled
         if not isinstance(chunk_length, int) or isinstance(chunk_length, bool):
             raise ValueError(
                 f"chunk_length must be a positive int or None, got {chunk_length!r}."
@@ -1312,11 +1390,13 @@ class NetworkRNN(tf.keras.layers.Layer):
             if chunk_grad == "truncated":
                 carry_pop = tuple(tf.stop_gradient(t) for t in carry_pop)
                 carry_syn = tuple(tf.stop_gradient(t) for t in carry_syn)
-                rates_k, stab_k, fp, fs, _, _ = self._scan_compiled(
+                rates_k, stab_k, fp, fs, _, _ = scan_fn(
                     t_k, carry_pop, carry_syn, inputs_k
                 )
             else:
-                flat = self._checkpointed_segment(t_k, inputs_k, carry_pop, carry_syn)
+                flat = self._checkpointed_segment(
+                    t_k, inputs_k, carry_pop, carry_syn, scan_fn
+                )
                 n_rates = len(pop_names)
                 rates_k = {name: flat[i] for i, name in enumerate(pop_names)}
                 stab_k = flat[n_rates]

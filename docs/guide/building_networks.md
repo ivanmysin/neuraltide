@@ -38,7 +38,7 @@ graph.validate()  # проверка топологии
 |-----------|----------|--------------------|
 | `IzhikevichMeanField` | Mean-field адаптивная квадратичная (Izhikevich) | Основной выбор для возбуждающих/тормозных популяций с богатой внутренней динамикой (спайки, адаптация) |
 | `WilsonCowan` | Rate-модель `τ·dE/dt = −E + F(w·E + I_ext + I_syn)` | Компактные rate-сети, E–I баланс, быстрые эксперименты; торможение — только через входящие синапсы |
-| `BrunelFokkerPlanck` | Уравнение Фоккера–Планка для популяции ЛИФ-нейронов (Brunel 2000, модель A) в абсолютном фрейме | Одиночная популяция ЛИФ с точной статистикой пороговых событий; связь с сетью — через `I_syn` в мкА/см² |
+| `BrunelFokkerPlanck` | Уравнение Фоккера–Планка для популяции ЛИФ-нейронов (Brunel 2000, модель A) | Одиночная популяция ЛИФ с точной статистикой пороговых событий; связь с сетью — через `mu_0 + I_syn` |
 
 **Минимальные примеры:**
 
@@ -79,11 +79,10 @@ rate_pop = WilsonCowan(
 )
 ```
 
-Для `BrunelFokkerPlanck` параметры — `C_m`, `g_L`, `E_L`, `V_th`,
-`V_reset`, `tau_rp`, `I_inj`, `sigma_I`; объект всегда одноюнитный
-(`n_units=1`), состояние `[P, p_r, nu_buf]`. У этой модели есть особые
-правила интегрирования — см.
-[Запуск симуляций](running_simulations.md#brunelfokkerplanck).
+Для `BrunelFokkerPlanck` параметры — `tau_m`, `v_theta`, `v_reset`,
+`tau_rp`, `mu_0`, `sigma_ext`; объект всегда одноюнитный (`n_units=1`),
+состояние `[P, p_r, nu_buf]`. У этой модели есть особые правила
+интегрирования — см. [Запуск симуляций](running_simulations.md#brunelfokkerplanck).
 
 Базовый класс `FokkerPlanckPopulation` — абстрактный: свою FP-модель
 наследуют от него и задают начальное распределение напряжений (готовый
@@ -428,6 +427,10 @@ graph.validate()
 **Минимальный пример:**
 
 ```python
+import tensorflow as tf
+import neuraltide.inputs
+import neuraltide.populations
+import neuraltide.synapses
 from neuraltide.config.schema import (
     InputConfig,
     NetworkConfig,
@@ -492,20 +495,14 @@ network, generators = build_network_from_config(config)
 
 **Типичные ошибки и ограничения:**
 
-- Фабрика возвращает только `(network, generators)` и не отдаёт наружу
-  построенный `NetworkGraph`. Чтобы упаковать входы для прогона,
-  соберите ту же раскладку входов на собственном графе (порядок объявлений
-  должен совпадать с `config.inputs`):
+- Фабрика возвращает `(network, generators)`. Порядок `generators`
+  совпадает с `config.inputs`, поэтому входы для прогона собираются
+  конкатенацией в том же порядке:
 
   ```python
-  graph = NetworkGraph(dt=0.5)
-  for name, gen in generators.items():
-      graph.declare_input(name, n_units=gen.n_units)
-  inputs = graph.pack_inputs({name: gen(t_seq) for name, gen in generators.items()})
+  inputs = tf.concat([gen(t_seq) for gen in generators.values()], axis=-1)
+  output = network(t_seq, inputs=inputs)
   ```
-
-  Если упаковка входов — центральная часть сценария, удобнее собирать
-  сеть вручную через `NetworkGraph`.
 - Имена классов — строки из реестров; неизвестное имя — `ValueError`.
 - Параметры генератора вкладываются как `{"dt": ..., "params": {...}}`;
   параметры синапса должны включать `n_pre`/`n_post`.

@@ -3,7 +3,7 @@
 NeuralTide поддерживает два метода вычисления градиентов для обучения:
 
 1. **BPTT** (Backpropagation Through Time) — стандартный метод через TensorFlow GradientTape
-2. **Adjoint** ( метод сопряжённых состояний) — метод с низким потреблением памяти
+2. **Discrete adjoint** (дискретный метод сопряжённых состояний) — метод с низким потреблением памяти, дифференцирующий тот же split- или network-wide шаг, что и прямой прогон
 
 По умолчанию используется BPTT. Для переключения на adjoint см. раздел [Метод сопряжённых состояний](#метод-сопряжённых-состояний).
 
@@ -37,8 +37,8 @@ history = trainer.fit(t_seq, inputs=inputs, epochs=epochs, verbose=1)
 
 ### Методы Trainer
 
-- `fit(t_seq, inputs=None, epochs, verbose)` — обучение сети
-- `predict(t_seq, inputs)` — предсказание без обучения
+- `fit(t_seq, inputs=None, epochs=10, callbacks=None, verbose=1, initial_state=None)` — обучение сети; цели берутся из `loss_fn`
+- `predict(t_seq, inputs, chunk_length=None, chunk_grad='checkpointed')` — предсказание без обучения
 - `export_results(path, format="json")` — экспорт результатов в JSON или CSV
 
 ### Экспорт результатов
@@ -82,7 +82,9 @@ loss = MSELoss(target)
 
 ### StabilityPenalty
 
-Штраф за численную нестабильность (NaN, Inf, слишком большие значения):
+Возвращает `output.stability_loss` — взвешенную оценку локальной ошибки
+интегрирования, накопленную в split-режиме. В network-режиме эта оценка
+не вычисляется и равна нулю:
 
 ```python
 from neuraltide.training import StabilityPenalty
@@ -161,29 +163,28 @@ callbacks = [ExperimentLogger(log_dir="./logs")]
 
 ## Метод сопряжённых состояний
 
-Метод сопряжённых состояний (adjoint state method) — это техника вычисления градиентов, которая требует значительно меньше памяти чем BPTT.
+Метод сопряжённых состояний (adjoint state method) вычисляет градиенты через отдельные локальные шаги backward pass и не хранит полный вычислительный граф BPTT для всех шагов.
 
 ### Зачем нужен adjoint?
 
-BPTT хранит все состояния сети на всех временных шагах для вычисления градиентов через backpropagation. Это требует O(T) памяти, где T — число шагов.
+BPTT хранит состояния и активации вычислительного графа на всех временных шагах для backpropagation. Это требует O(T) памяти, где T — число шагов.
 
-Adjoint вычисляет градиенты через backward pass, аналогично методу сопряжённых состояний в численной оптимизации. Требует O(1) дополнительной памяти.
+Discrete adjoint тоже хранит стекированные состояния всех T шагов: память под состояния остаётся O(T). Экономия относится к локальным вычислительным графам и Python-объектам backward pass: их число и размер не растут с T (O(1) по T), а полный граф активаций BPTT не сохраняется.
 
 ### Когда использовать adjoint?
 
-- **Длинные временные последовательности** (T > 500)
-- **Ограниченная видеопамять** (GPU)
+- **Длинные временные последовательности** (T > 500), когда основной расход приходится на активации графа BPTT
+- **Ограниченная видеопамять** (GPU) с учётом того, что стек состояний O(T) всё равно хранится
 - **Большие модели** с many parameters
 
-### Потребление памяти (измерения)
+### Потребление памяти и времени
 
-| T | BPTT RAM | Adjoint RAM | Уменьшение |
-|---|----------|------------|-------------|
-| 100 | 15 MB | 2 MB | 7.5x |
-| 500 | 72 MB | 3 MB | 24x |
-| 1000 | 144 MB | 4 MB | 36x |
-
-Время вычисления adjoint немного больше, чем BPTT, из-за Python loop.
+Дискретный adjoint использует сохранённые стекированные состояния и строит
+локальный `GradientTape` на каждом шаге backward pass. Память под состояния —
+O(T), под локальные графы шага и Python-объекты — O(1) по T. Конкретные
+затраты памяти и времени зависят от сети, интегратора, dtype и устройства;
+измеряйте их на своей задаче через
+[`example_compare_gradients.py`](../examples/example_compare_gradients.py).
 
 ### Использование adjoint
 
@@ -206,7 +207,7 @@ from neuraltide.optimization import compare_bptt_adjoint
 
 report = compare_bptt_adjoint(network, loss_fn, t_seq, inputs=inputs)
 
-print(report["loss_abs_diff"])  # разница потерь BPTT vs adjoint (~1e-7)
+print(report["loss_abs_diff"])  # разница потерь BPTT vs adjoint
 print(report["max_grad_abs_diff"])  # максимальная разница градиентов
 print(report["cosine_similarity"])  # косинусная близость векторов градиентов
 ```
@@ -215,16 +216,10 @@ print(report["cosine_similarity"])  # косинусная близость ве
 
 `AdjointSolver` захватывает `network.integration_mode` (по умолчанию
 `'split'`) и проигрывает его во всех шагах backward-циклов, поэтому
-**discrete adjoint** (по умолчанию, `use_analytical_adjoint=False`) и BPTT
-поддержаны в обоих режимах и дифференцируют ровно тот шаг, который сделан
-в прямом прогоне — включая network-wide шаг `step_network`
-(`integration_mode='network'`).
-
-**Analytical adjoint** (`use_analytical_adjoint=True`) привязан к
-split-шагу (`adjoint_derivatives()`/`parameter_jacobian()` моделей): в
-network-режиме конструктор `AdjointSolver` бросает `NotImplementedError`.
-Используйте discrete adjoint или соберите сеть с
-`integration_mode='split'`.
+**discrete adjoint** дифференцирует ровно тот шаг, который сделан в прямом
+прогоне — включая network-wide шаг `step_network`
+(`integration_mode='network'`). Adjoint и BPTT поддержаны в обоих режимах
+интегрирования.
 
 **Ограничение stability-штрафа**: `step_network` не возвращает per-step
 `local_error`, поэтому в network-режиме `stability_loss` равен нулю и
@@ -325,7 +320,6 @@ print(f"Final loss: {history.loss_history[-1]:.4f}")
 ## Ограничения
 
 1. **Adjoint работает только для моделей с дискретным временем** — непрерывные методы (CTNG) не поддерживаются
-2. **Точность градиентов ~1e-7** — достаточна для обучения, но не для теоретических исследований
-3. **Медленнее BPTT** — из-за Python loop, рекомендуется для длинных последовательностей где память важнее скорости
-4. **Analytical adjoint — только split-режим** — с `integration_mode='network'` используйте discrete adjoint (или BPTT)
-5. **Stability-штрафы — только split-режим** — в network-режиме `stability_loss == 0` и `StabilityPenalty` не оценивается
+2. **Проверяйте согласие с BPTT на своей задаче** — `compare_bptt_adjoint` возвращает абсолютные разницы и cosine similarity; универсальной константы точности нет
+3. **Adjoint несовместим с XLA и чанкингом** — `Trainer(jit_compile=True, grad_method='adjoint')` поднимает `NotImplementedError`, а `chunk_length` с adjoint — `ValueError`
+4. **Stability-штрафы — только split-режим** — в network-режиме `stability_loss == 0` и `StabilityPenalty` не оценивается

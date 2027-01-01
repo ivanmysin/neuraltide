@@ -7,7 +7,8 @@ initialize_from_single_shooting даёт нулевые разрывы; град
 уменьшение разрывов и finalize (loss_single ≈ loss_ms, consistent);
 фиксированный residual layout с тождеством 0.5·||r||² == loss_ms;
 градиент свободных shooting-координат согласован с FD (float64);
-честный NotImplementedError для BrunelFokkerPlanck; восстановление
+честный NotImplementedError для BrunelFokkerPlanck и PhysioLIFPopulation;
+восстановление
 свободного прогона через to_single_shooting_problem; include_syn_states
 на сети с TsodyksMarkramSynapse; scalar-only objective (evaluate без
 residual-интерфейса); общие счётчики и bounds расширенного пространства;
@@ -34,7 +35,11 @@ from neuraltide.optimization.shooting import (
     ShootingConfig,
     SingleShootingCheck,
 )
-from neuraltide.populations import BrunelFokkerPlanck, WilsonCowan
+from neuraltide.populations import (
+    BrunelFokkerPlanck,
+    PhysioLIFPopulation,
+    WilsonCowan,
+)
 from neuraltide.synapses import TsodyksMarkramSynapse
 
 
@@ -265,16 +270,15 @@ class TestBrunelRefusal:
         pop = BrunelFokkerPlanck(
             dt=0.5,
             params={
-                "C_m": {"value": 1.0, "trainable": False},
-                "g_L": {"value": 0.1, "trainable": False},
-                "E_L": {"value": -60.0, "trainable": False},
-                "V_th": {"value": -45.0, "trainable": False},
-                "V_reset": {"value": -60.0, "trainable": False},
+                "tau_m": {"value": 20.0, "trainable": False},
+                "v_theta": {"value": 20.0, "trainable": False},
+                "v_reset": {"value": 10.0, "trainable": False},
                 "tau_rp": {"value": 2.0, "trainable": False},
-                "I_inj": {"value": 1.5, "trainable": False},
-                "sigma_I": {"value": 0.30, "trainable": False},
+                "mu_0": {"value": 18.0, "trainable": False},
+                "sigma_ext": {"value": 3.0, "trainable": False},
             },
             grid_size=64,
+            v_min=-80.0,
             name="brunel",
         )
         graph = NetworkGraph(dt=0.5)
@@ -285,6 +289,35 @@ class TestBrunelRefusal:
         space = ParameterSpace.from_network(network)
         problem = CalibrationProblem(network, space, t_seq, objective=None)
         with pytest.raises(NotImplementedError, match="BrunelFokkerPlanck"):
+            MultipleShootingProblem(problem, ShootingConfig(2))
+
+
+class TestPhysioLIFRefusal:
+    def test_physio_lif_raises_not_implemented(self):
+        neuraltide.config.set_dtype(tf.float64)
+        pop = PhysioLIFPopulation(
+            dt=0.5,
+            params={
+                "C_m": 1.0,
+                "g_L": 0.1,
+                "E_L": -60.0,
+                "V_th": -45.0,
+                "V_reset": -60.0,
+                "tau_rp": 2.0,
+                "I_inj": 1.0,
+                "sigma_I": 0.6,
+            },
+            grid_size=64,
+            name="physio",
+        )
+        graph = NetworkGraph(dt=0.5)
+        graph.add_population("physio", pop)
+        with pytest.warns(UserWarning, match="no incoming synapses"):
+            network = NetworkRNN(graph, EulerIntegrator())
+        t_seq = tf.constant(np.zeros([1, 8, 1], dtype=np.float64))
+        space = ParameterSpace.from_network(network)
+        problem = CalibrationProblem(network, space, t_seq, objective=None)
+        with pytest.raises(NotImplementedError, match="PhysioLIFPopulation"):
             MultipleShootingProblem(problem, ShootingConfig(2))
 
 

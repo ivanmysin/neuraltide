@@ -189,9 +189,11 @@ lo, hi = problem.bounds_phi()  # физические границы в коор
   входов невозможен.
 - `residual()` требует objective с residual-интерфейсом (`ResidualLoss`);
   иначе статус `Evaluation.status == "no_residual_interface"`.
-- API по умолчанию eager (есть опция `compiled=True`, см. ниже) и
-  пакетный размер 1; прогоны длинных горизонтов дорогие — об этом ниже
-  (continuation, shooting).
+- Optimization API по умолчанию eager (есть опция `compiled=True`, см.
+  ниже). `NetworkRNN` поддерживает B>1 с общим протоколом, а
+  `MultiExperimentProblem(vectorize=True)` объединяет согласованные
+  эксперименты в батч; ограничения перечислены в
+  [optimization.md](../optimization.md#ограничения).
 
 **Компилируемый режим (`compiled=True`).** Для длинных горизонтов и
 многоитерационной оптимизации (L-BFGS-B, DE, мультистарт) включайте
@@ -211,7 +213,8 @@ problem = CalibrationProblem(
 отладке и FD/Taylor-диагностике (forward-AD несовместим с
 gradient-прогонами на одном экземпляре сети). Подробности и связка с
 `Trainer(jit_compile=True)` — в
-[optimization.md](../optimization.md#компилируемый-режим-tffunction).
+[optimization.md](../optimization.md#компилируемый-режим-tffunction). У задачи
+`jit_compile=True` требует `compiled=True`.
 
 ## Верификация задачи до оптимизации
 
@@ -259,8 +262,7 @@ check = compare_bptt_adjoint(network, loss_fn, t_seq, inputs=inputs, target=targ
   проводите в точке вдали от минимума (как в примере выше, со сдвигом φ).
 - Наклоны, зависшие у 0 или у предела округления, — повод проверить
   dtype (float32 округляет рано), шаг и границы параметров.
-- `dt_convergence` не предназначен для `BrunelFokkerPlanck`: шаг неявный
-  и использует собственный `dt` популяции, а не внешний `dt` сети.
+- `dt_convergence` не предназначен для `BrunelFokkerPlanck`.
 
 ## Локальные оптимизаторы: L-BFGS-B и least_squares
 

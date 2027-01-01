@@ -8,7 +8,7 @@ Keras-совместимая обёртка для NetworkRNN.
 
 ## Обзор
 
-`BrainModelKeras` оборачивает `NetworkRNN` в стандартный интерфейс `tf.keras.Model`, позволяя использовать привычные методы `compile()` и `fit()`.
+`BrainModelKeras` оборачивает `NetworkRNN` в стандартный интерфейс `tf.keras.Model`, позволяя использовать привычные методы `compile()` и `fit()`. Обёртка генерирует время от `dt` и работает с одним слотом входа; для батч-прогонов B>1 используйте `NetworkRNN` напрямую.
 
 ---
 
@@ -132,9 +132,9 @@ print(output.firing_rates["exc"].shape)  # [1, T, 1]
 Forward pass.
 
 **Аргументы**:
-- `inputs`: tf.Tensor `[T, total_input_units]` или `[batch, T, total_input_units]` — firing rates входов. NetworkRNN поддерживает batch=1.
+- `inputs`: tf.Tensor `[T, total_input_units]` или `[batch, T, total_input_units]` — firing rates входов. Двумерный вход получает batch-ось 1; у трёхмерного обёртка берёт только слот `inputs[0]`, поэтому результат всегда имеет B=1. Для настоящего батч-прогона используйте `NetworkRNN` напрямую.
 - `training`: bool — флаг обучения
-- `initial_state`: Optional[Tuple[StateList, StateList]] — начальное состояние
+- `initial_state`: Optional[Tuple[StateList, StateList]] — начальное состояние для прогона B=1
 
 **Возвращает**: `NetworkOutput`
 

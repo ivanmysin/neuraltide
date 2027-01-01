@@ -14,17 +14,20 @@ neuraltide.optimization — слой калибровки поверх моде�
 - problem: CalibrationProblem — единые операции simulate/evaluate/
   value_and_gradient/residual/validate; view-хелперы (time_slice,
   with_objective, with_inputs, with_initial_state) с общими счётчиками;
-  Experiment, MultiExperimentProblem (сумма потерь по экспериментам в
-  одной GradientTape), FrozenProblem (подпространство φ);
+  Experiment, MultiExperimentProblem (цикловой режим — сумма потерь;
+  vectorize=True — среднее по экспериментам одним батч-прогоном),
+  FrozenProblem (подпространство φ);
 - results: Evaluation, OptimizationResult и производные DTO результатов
   оптимизации (LocalOptimizerResult, StartResult, MultistartResult,
   RunCheckpoint, JacobianResult) с единой JSON-сериализацией;
 - diagnostics: FD/Taylor/dot-product/dt/dtype проверки градиентов;
 - local: SciPy-адаптеры minimize_lbfgsb / least_squares (TRF/LM) поверх
   CalibrationProblem;
-- sensitivities: residual_jvp / residual_jacobian (forward sensitivities),
-  value_and_gradient_checkpointed (сегментный прогон + checkpointing),
-  truncated_bptt (явно приближённый режим с free-run проверкой);
+- sensitivities: residual_jvp / residual_jacobian (forward sensitivities;
+  guard стоимости n·T·B с рекомендацией FD), residual_jacobian_fd
+  (центральные разности), value_and_gradient_checkpointed (сегментный
+  прогон + checkpointing), truncated_bptt (явно приближённый режим с
+  free-run проверкой);
 - shooting: MultipleShootingProblem — сегменты с независимыми начальными
   состояниями и continuity-штрафом (penalty method, finalize-чек);
 - strategies: sample_phi0s (Sobol/LHS/random), multistart (screening ->
@@ -59,8 +62,10 @@ neuraltide.optimization — слой калибровки поверх моде�
 diagnostics) импортированы eager-импортом; имена остальных модулей
 (local/sensitivities/shooting/strategies/schedules/identifiability/
 global_search/robust/constraints/uq/parallel) доступны лениво через
-PEP-562 __getattr__ по _LAZY_MAP. Все модули — eager-режим, batch=1
-(контракт NetworkRNN); публичный API — через __all__ ниже.
+PEP-562 __getattr__ по _LAZY_MAP. По умолчанию задачи работают в eager;
+compiled=True включает графовый путь, jit_compile=True требует compiled=True.
+NetworkRNN поддерживает batch B>1 (кроме задокументированных ограничений
+отдельных интеграторов и UQ). Публичный API — через __all__ ниже.
 """
 
 import importlib
@@ -141,6 +146,7 @@ _LAZY_MAP: dict[str, str] = {
     # sensitivities
     "residual_jvp": "neuraltide.optimization.sensitivities",
     "residual_jacobian": "neuraltide.optimization.sensitivities",
+    "residual_jacobian_fd": "neuraltide.optimization.sensitivities",
     "value_and_gradient_checkpointed": "neuraltide.optimization.sensitivities",
     "truncated_bptt": "neuraltide.optimization.sensitivities",
     "CheckpointedGradient": "neuraltide.optimization.sensitivities",
@@ -340,6 +346,7 @@ __all__ = [
     "residual_diagnostics",
     "residual_jacobian",
     # sensitivities
+    "residual_jacobian_fd",
     "residual_jvp",
     # strategies
     "sample_phi0s",

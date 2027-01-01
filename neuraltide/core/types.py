@@ -19,3 +19,8 @@ def cast_if_needed(val: TensorType, dtype: tf.DType) -> TensorType:
     if isinstance(val, tf.Tensor) and val.dtype == dtype:
         return val
     return tf.cast(val, dtype)
+
+
+def zero_width_inputs(t_sequence: TensorType, dtype: tf.DType) -> TensorType:
+    """Нулевой вход [batch, T, 0] для сетей без объявленных входов."""
+    return tf.zeros([tf.shape(t_sequence)[0], tf.shape(t_sequence)[1], 0], dtype=dtype)

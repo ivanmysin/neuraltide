@@ -14,6 +14,12 @@ class StaticSynapse(SynapseModel):
 
     I_syn = gsyn_max * FRpre_normed * (e_r - post_v)
     g_syn = gsyn_max * FRpre_normed
+
+    где FRpre_normed = pconn * (pre_firing_rate / 1000) — частотная
+    семантика (без dt), согласованная с compute_current():
+    forward() и compute_current() дают одинаковый ток. Параметр dt
+    сохранён в сигнатуре forward() по контракту SynapseModel, но на
+    результат не влияет.
     """
 
     def __init__(self, n_pre: int, n_post: int, dt: float, params: dict, **kwargs):
@@ -41,7 +47,7 @@ class StaticSynapse(SynapseModel):
         pconn = _c(self.pconn, dtype)
         e_r = _c(self.e_r, dtype)
 
-        firing_probs = dt * pre_firing_rate / 1000.0
+        firing_probs = pre_firing_rate / 1000.0
         FRpre_normed = pconn * firing_probs[:, :, tf.newaxis]  # [B, n_pre, n_post]
 
         post_v = post_voltage[:, tf.newaxis, :]  # [B, 1, n_post]
@@ -90,68 +96,6 @@ class StaticSynapse(SynapseModel):
         g_syn = tf.reduce_sum(gsyn_max * FRpre_normed, axis=-2)
 
         return {"I_syn": I_syn, "g_syn": g_syn}
-
-    def adjoint_derivatives(
-        self,
-        adjoint_state: StateList,
-        state: StateList,
-        pre_firing_rate: TensorType,
-        post_voltage: TensorType,
-    ) -> StateList:
-        return []
-
-    def parameter_jacobian(
-        self,
-        param_name: str,
-        state: StateList,
-        pre_firing_rate: TensorType,
-        post_voltage: TensorType,
-    ) -> TensorType:
-        dtype = neuraltide.config.get_dtype()
-        return tf.zeros([self.n_pre, self.n_post], dtype=dtype)
-
-    def compute_current_state_vjp(
-        self,
-        lam_I: TensorType,
-        lam_g: TensorType,
-        state: StateList,
-        pre_firing_rate: TensorType,
-        post_voltage: TensorType,
-    ) -> StateList:
-        return []
-
-    def compute_current_param_grad(
-        self,
-        lam_I: TensorType,
-        lam_g: TensorType,
-        state: StateList,
-        pre_firing_rate: TensorType,
-        post_voltage: TensorType,
-    ) -> dict[str, TensorType]:
-        """
-        Static synapse: gsyn_max only.
-
-        I_syn = sum_j(gsyn_max * FRpre_normed * (e_r - post_v))
-        ∂I_syn/∂gsyn_max[i,j] = FRpre_normed[i,j] * (e_r[i,j] - post_v[j])
-        """
-        dtype = neuraltide.config.get_dtype()
-        gsyn_max = tf.cast(self.gsyn_max, dtype)
-        pconn = tf.cast(self.pconn, dtype)
-        e_r = tf.cast(self.e_r, dtype)
-
-        firing_probs = pre_firing_rate / 1000.0
-        FRpre_normed = pconn * firing_probs[:, :, tf.newaxis]  # [B, n_pre, n_post]
-
-        post_v = post_voltage[:, tf.newaxis, :]  # [B, 1, n_post]
-        lam_I_b = lam_I[:, tf.newaxis, :]
-        lam_g_b = lam_g[:, tf.newaxis, :]
-
-        if self.gsyn_max.trainable:
-            dgsyn_max = FRpre_normed * (lam_I_b * (e_r - post_v) + lam_g_b)
-        else:
-            dgsyn_max = tf.zeros_like(gsyn_max)
-
-        return {"gsyn_max": dgsyn_max}
 
     @property
     def parameter_spec(self) -> dict[str, dict[str, any]]:

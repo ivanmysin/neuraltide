@@ -14,6 +14,9 @@ class CompositeSynapse(SynapseModel):
         I_syn_total = sum(I_syn_i for i in components)
         g_syn_total = sum(g_syn_i for i in components)
 
+    Каналы `g_nmda` и `I_nmda_mean` также суммируются; у компонент без этих
+    каналов их вклад нулевой.
+
     Args:
         components: список кортежей (name, SynapseModel) для каждой компоненты.
     """
@@ -51,6 +54,8 @@ class CompositeSynapse(SynapseModel):
         batch = tf.shape(pre_firing_rate)[0]
         total_I_syn = tf.zeros([batch, self.n_post], dtype=dtype)
         total_g_syn = tf.zeros([batch, self.n_post], dtype=dtype)
+        total_g_nmda = tf.zeros([batch, self.n_post], dtype=dtype)
+        total_I_nmda_mean = tf.zeros([batch, self.n_post], dtype=dtype)
 
         new_states = []
         state_idx = 0
@@ -66,9 +71,19 @@ class CompositeSynapse(SynapseModel):
 
             total_I_syn += current_dict["I_syn"]
             total_g_syn += current_dict["g_syn"]
+            total_g_nmda += current_dict.get("g_nmda", 0.0)
+            total_I_nmda_mean += current_dict.get("I_nmda_mean", 0.0)
             new_states.extend(new_syn_state)
 
-        return ({"I_syn": total_I_syn, "g_syn": total_g_syn}, new_states)
+        return (
+            {
+                "I_syn": total_I_syn,
+                "g_syn": total_g_syn,
+                "g_nmda": total_g_nmda,
+                "I_nmda_mean": total_I_nmda_mean,
+            },
+            new_states,
+        )
 
     def derivatives(
         self,
@@ -105,6 +120,8 @@ class CompositeSynapse(SynapseModel):
         batch = tf.shape(pre_firing_rate)[0]
         total_I_syn = tf.zeros([batch, self.n_post], dtype=dtype)
         total_g_syn = tf.zeros([batch, self.n_post], dtype=dtype)
+        total_g_nmda = tf.zeros([batch, self.n_post], dtype=dtype)
+        total_I_nmda_mean = tf.zeros([batch, self.n_post], dtype=dtype)
 
         state_idx = 0
 
@@ -116,8 +133,15 @@ class CompositeSynapse(SynapseModel):
             comp_current = syn.compute_current(syn_state, pre_firing_rate, post_voltage)
             total_I_syn += comp_current["I_syn"]
             total_g_syn += comp_current["g_syn"]
+            total_g_nmda += comp_current.get("g_nmda", 0.0)
+            total_I_nmda_mean += comp_current.get("I_nmda_mean", 0.0)
 
-        return {"I_syn": total_I_syn, "g_syn": total_g_syn}
+        return {
+            "I_syn": total_I_syn,
+            "g_syn": total_g_syn,
+            "g_nmda": total_g_nmda,
+            "I_nmda_mean": total_I_nmda_mean,
+        }
 
     @property
     def parameter_spec(self) -> dict[str, dict[str, any]]:
@@ -127,96 +151,3 @@ class CompositeSynapse(SynapseModel):
             for param_name, param_info in syn_spec.items():
                 spec[f"{name}_{param_name}"] = param_info
         return spec
-
-    def adjoint_derivatives(
-        self,
-        adjoint_state: StateList,
-        state: StateList,
-        pre_firing_rate: TensorType,
-        post_voltage: TensorType,
-    ) -> StateList:
-        derivs = []
-        state_idx = 0
-        lam_idx = 0
-        for name, syn in self.components:
-            n = len(syn.state_size)
-            syn_state = state[state_idx : state_idx + n]
-            syn_lam = adjoint_state[lam_idx : lam_idx + n]
-            derivs.extend(
-                syn.adjoint_derivatives(
-                    syn_lam, syn_state, pre_firing_rate, post_voltage
-                )
-            )
-            state_idx += n
-            lam_idx += n
-        return derivs
-
-    def parameter_jacobian(
-        self,
-        param_name: str,
-        state: StateList,
-        pre_firing_rate: TensorType,
-        post_voltage: TensorType,
-    ) -> TensorType:
-        prefix = param_name.split("_", 1)[0]
-        rest = param_name[len(prefix) + 1 :]
-        state_idx = 0
-        for name, syn in self.components:
-            n = len(syn.state_size)
-            syn_state = state[state_idx : state_idx + n]
-            if name == prefix:
-                return syn.parameter_jacobian(
-                    rest, syn_state, pre_firing_rate, post_voltage
-                )
-            state_idx += n
-        dtype = neuraltide.config.get_dtype()
-        # Fallback — per-sample форма с батч-осью (как у состояний синапсов).
-        batch = tf.shape(state[0])[0] if state else 1
-        return tf.zeros([batch, self.n_pre, self.n_post], dtype=dtype)
-
-    def compute_current_state_vjp(
-        self,
-        lam_I: TensorType,
-        lam_g: TensorType,
-        state: StateList,
-        pre_firing_rate: TensorType,
-        post_voltage: TensorType,
-    ) -> StateList:
-        result = []
-        state_idx = 0
-        for name, syn in self.components:
-            n = len(syn.state_size)
-            syn_state = state[state_idx : state_idx + n]
-            try:
-                contrib = syn.compute_current_state_vjp(
-                    lam_I, lam_g, syn_state, pre_firing_rate, post_voltage
-                )
-            except NotImplementedError:
-                contrib = [tf.zeros_like(s) for s in syn_state]
-            result.extend(contrib)
-            state_idx += n
-        return result
-
-    def compute_current_param_grad(
-        self,
-        lam_I: TensorType,
-        lam_g: TensorType,
-        state: StateList,
-        pre_firing_rate: TensorType,
-        post_voltage: TensorType,
-    ) -> dict[str, TensorType]:
-        result = {}
-        state_idx = 0
-        for name, syn in self.components:
-            n = len(syn.state_size)
-            syn_state = state[state_idx : state_idx + n]
-            try:
-                comp_grad = syn.compute_current_param_grad(
-                    lam_I, lam_g, syn_state, pre_firing_rate, post_voltage
-                )
-                for pname, grad_val in comp_grad.items():
-                    result[f"{name}_{pname}"] = grad_val
-            except NotImplementedError:
-                pass
-            state_idx += n
-        return result

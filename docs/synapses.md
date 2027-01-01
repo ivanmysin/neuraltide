@@ -30,13 +30,19 @@ pconn = [[1.0, 0.0], [0.0, 1.0]]
 
 ### Выход синапса
 
-Метод `forward()` возвращает словарь:
+Методы `forward()` и `compute_current()` возвращают словарь с батч-осью:
 ```python
 {
-    "I_syn": tf.Tensor[1, n_post],  # синаптический ток
-    "g_syn": tf.Tensor[1, n_post],  # синаптическая проводимость
+    "I_syn": tf.Tensor[B, n_post],  # синаптический ток
+    "g_syn": tf.Tensor[B, n_post],  # синаптическая проводимость
 }
 ```
+
+`NMDASynapse` дополнительно возвращает pre-block `g_nmda` и
+`I_nmda_mean == I_syn`; сеть суммирует эти каналы отдельно для
+`PhysioLIFPopulation(nmda_mode='grid')`. Поле `constraint` в примерах
+`parameter_spec` ниже — legacy-метаданные, а не импортируемые классы; см.
+[Ограничения](constraints.md#строки-constraint-в-parameter_spec).
 
 ### Единицы gsyn_max и e_r
 
@@ -82,7 +88,9 @@ I_syn = gsyn_max * FRpre_normed * (e_r - post_v)
 g_syn = gsyn_max * FRpre_normed
 ```
 
-где `FRpre_normed = pconn * (dt * pre_firing_rate / 1000)`
+где `FRpre_normed = pconn * (pre_firing_rate / 1000)` (частотная семантика, без dt).
+`forward()` и `compute_current()` дают одинаковый ток; параметр `dt` в сигнатуре
+`forward()` сохранён по контракту `SynapseModel`, но на результат не влияет.
 
 ### Конструктор
 
@@ -131,13 +139,13 @@ state_size = []  # пустой список, нет состояния
     "gsyn_max": {
         "shape": (n_pre, n_post),
         "trainable": ...,
-        "constraint": "NonNegConstraint",
+        "constraint": ...,  # legacy-строка
         "units": "mS/cm^2",
     },
     "pconn": {
         "shape": (n_pre, n_post),
         "trainable": False,
-        "constraint": "UnitIntervalConstraint",
+        "constraint": ...,  # legacy-строка
         "units": "dimensionless",
     },
     "e_r": {
@@ -156,10 +164,7 @@ state_size = []  # пустой список, нет состояния
 **Файл**: `neuraltide/synapses/second_order.py`
 
 Непластичный синапс с фильтром второго порядка (двойная экспонента)
-между пресинаптической частотой разрядов и проводимостью. Поддерживает
-adjoint-метод градиентов (реализованы `adjoint_derivatives()`,
-`parameter_jacobian()`, `compute_current_state_vjp()`,
-`compute_current_param_grad()`).
+между пресинаптической частотой разрядов и проводимостью.
 
 ### Уравнения
 
@@ -172,6 +177,8 @@ g_syn = gsyn_max · g_s
 
 где `ν_pre = pconn · pre_firing_rate / 1000` (частота в кГц).
 Стационарное состояние: `g_s,eq = ν_pre`.
+`forward()` — один шаг полу-неявного Эйлера этой ОДУ с шагом dt
+(обновлённый `dg_s` используется для `g_s`), не аналитический пропагатор.
 
 ### Конструктор
 
@@ -227,7 +234,7 @@ state_size = [
     "gsyn_max": {
         "shape": (n_pre, n_post),
         "trainable": ...,
-        "constraint": "NonNegConstraint",
+        "constraint": ...,  # legacy-строка
         "units": "mS/cm^2",
     },
     "tau1": {
@@ -245,7 +252,7 @@ state_size = [
     "pconn": {
         "shape": (n_pre, n_post),
         "trainable": False,
-        "constraint": "UnitIntervalConstraint",
+        "constraint": ...,  # legacy-строка
         "units": "dimensionless",
     },
     "e_r": {
@@ -268,9 +275,18 @@ NMDA синапс с двойной экспонентой и магниевым
 ### Уравнения
 
 ```
-# Кинетика двойной экспоненты:
+# ОДУ (derivatives):
+d(gnmda)/dt  = dgnmda
+d(dgnmda)/dt = (s_input - gnmda - (tau1 + tau2)*dgnmda) / (tau1*tau2)
+
+# Drive-терм: входная частота nu_pre в Гц, приведённая к кГц
+# (та же семантика, что у derivatives):
+s_input = pconn_nmda * nu_pre / 1000
+
+# forward() — один шаг полу-неявного Эйлера этой ОДУ с шагом dt
+# (обновлённый dgnmda используется для gnmda; не аналитический пропагатор):
 dgnmda_new = dgnmda + dt*(s_input - gnmda - (tau1 + tau2)*dgnmda) / (tau1*tau2)
-gnmda_new = gnmda + dt * dgnmda_new
+gnmda_new  = gnmda + dt * dgnmda_new
 
 # Магниевый блок:
 mg_block = 1 / (1 + Mgb * exp(-av*(post_v - v_ref)))
@@ -278,14 +294,7 @@ mg_block = 1 / (1 + Mgb * exp(-av*(post_v - v_ref)))
 # Синаптический ток:
 I_syn = gsyn_max_nmda * gnmda_new * mg_block * (e_r - post_v)
 g_syn = gsyn_max_nmda * gnmda_new * mg_block
-# ПРЕ-блочная проводимость (для FP-популяций):
-g_nmda = gsyn_max_nmda * gnmda_new
 ```
-
-`g_nmda` возвращается в словаре `forward()`/`compute_current()`.
-`NetworkRNN` агрегирует его в `total_synaptic_input["g_nmda"]`;
-`BrunelFokkerPlanck` использует его, чтобы усреднить `B(V)` по своему
-`P(V)`, а не считать блок при `<V>`.
 
 ### Конструктор
 
@@ -300,11 +309,6 @@ NMDASynapse(
 )
 ```
 
-`shared_gsyn=True` хранит `gsyn_max_nmda` как скаляр `[1, 1]` и
-broadcast'ит его на все пары `(pre, post)` — удобно для одной входной
-группы, проецирующейся на одну FP-популяцию. В абсолютном
-физиологическом фрейме `gsyn_max_nmda` задаётся в мС/см², `e_r` — в мВ.
-
 ### Параметры (params)
 
 | Параметр | Тип | Описание | Единицы |
@@ -317,6 +321,14 @@ broadcast'ит его на все пары `(pre, post)` — удобно для
 | `pconn_nmda` | matrix [n_pre, n_post] | Матрица соединений | безразмерный |
 | `e_r_nmda` | float/matrix | Потенциал реверса NMDA | ед. V_post (см. «Единицы gsyn_max и e_r») |
 | `v_ref` | float/matrix | Опорный потенциал для блока | ед. v_mean (см. «Единицы gsyn_max и e_r») |
+
+При `shared_gsyn=True` параметр `gsyn_max_nmda` обязан быть скаляром и
+хранится формы `(1, 1)` с broadcast на все пары; это удобно для единого
+population-wide NMDA-закона. Итоговый current-словарь содержит `I_syn`,
+`g_syn`, pre-block `g_nmda = Σ_pre(gsyn_max_nmda·gnmda)` и
+`I_nmda_mean = I_syn`. Использование этих каналов в FP-дрейфе описано в
+[PhysioLIFPopulation](populations.md#physiolifpopulation); готовый запуск —
+[`example_syn_nmda.py`](../examples/example_syn_nmda.py).
 
 **Пример**:
 ```python
@@ -353,7 +365,7 @@ state_size = [
     "gsyn_max_nmda": {
         "shape": (n_pre, n_post),
         "trainable": ...,
-        "constraint": "NonNegConstraint",
+        "constraint": ...,  # legacy-строка
         "units": "mS/cm^2",
     },
     "tau1_nmda": {
@@ -383,7 +395,7 @@ state_size = [
     "pconn_nmda": {
         "shape": (n_pre, n_post),
         "trainable": False,
-        "constraint": "UnitIntervalConstraint",
+        "constraint": ...,  # legacy-строка
         "units": "dimensionless",
     },
     "e_r_nmda": {
@@ -415,14 +427,43 @@ state_size = [
 a_  = A * exp(-dt/tau_d)
 r_  = 1 + (R - 1 + tau_d/(tau_d - tau_r)*A) * exp(-dt/tau_r) - tau_d/(tau_d - tau_r)*A
 u_  = U * exp(-dt/tau_f)
-
-R_new = r_ - U * r_ * FRpre_normed
 U_new = u_ + Uinc*(1 - u_)*FRpre_normed
-A_new = a_ + U * r_ * FRpre_normed
+released = U_new * r_ * FRpre_normed
+
+R_new = r_ - released
+A_new = a_ + released
 
 I_syn = gsyn_max * A_new * (e_r - post_v)
 g_syn = gsyn_max * A_new
 ```
+
+где `FRpre_normed = pconn * dt * pre_firing_rate / 1000` — «вероятность
+спайка за шаг».
+
+### Две численные схемы
+
+Для TsodyksMarkram существуют две внутренне согласованные, но разные
+численные схемы:
+
+1. **`forward()` (standalone-API)** — аналитические экспоненциальные
+   пропагаторы между шагами (см. уравнения выше). Релиз считается через
+   обновлённое значение `U_new` (тайминг hippocampome):
+   `released = U_new * r_ * FRpre_normed`. Множитель
+   `dt * pre_firing_rate / 1000` трактуется как вероятность спайка
+   пресинаптического нейрона за шаг.
+2. **Сетевой прогон** — ОДУ-форма `derivatives()`:
+   `dA/dt = -A/tau_d + U*R*s`, `dU/dt = -U/tau_f + Uinc*(1-U)*s`,
+   `dR/dt = (1 - R - A)/tau_r - U*R*s`, где
+   `s = pconn * pre_firing_rate / 1000`; интегрируется выбранным
+   интегратором (`integration_mode='split'` по умолчанию, либо
+   `'network'`). Здесь релиз идёт через текущее `U` на каждом
+   (под)шаге интегратора.
+
+Обе схемы сходятся при `dt → 0`, но при больших `dt` расходятся на
+`O(dt)` — это ожидаемо: это разные дискретизации одной и той же
+непрерывной динамики. Сетевые траектории (`NetworkRNN`) используют
+только схему 2; `forward()` — отдельный аналитический шаг для
+прямого вызова (например, в тестах и standalone-сценариях).
 
 ### Переменные состояния
 
@@ -499,7 +540,7 @@ state_size = [
     "gsyn_max": {
         "shape": (n_pre, n_post),
         "trainable": ...,
-        "constraint": "NonNegConstraint",
+        "constraint": ...,  # legacy-строка
         "units": "mS/cm^2",
     },
     "tau_f": {
@@ -529,7 +570,7 @@ state_size = [
     "pconn": {
         "shape": (n_pre, n_post),
         "trainable": False,
-        "constraint": "UnitIntervalConstraint",
+        "constraint": ...,  # legacy-строка
         "units": "dimensionless",
     },
     "e_r": {
@@ -621,16 +662,29 @@ state_size = static.state_size + nmda.state_size + stp.state_size
 
 ## Синаптическая динамика в сети
 
-Синапсы обновляются на каждом временном шаге в `_step_fn`:
+В сетевом прогоне (`NetworkRNN`) синапсы обновляются не через `forward()`,
+а через ОДУ-форму `derivatives()` выбранного интегратора. В режиме
+`integration_mode='split'` (по умолчанию) на каждом временном шаге:
 
 ```python
 # Для каждого синапса:
-pre_rate = src_pop.get_firing_rate(src_state)  # [1, n_pre]
-post_v = tgt_pop.observables(tgt_state)["v_mean"]  # [1, n_post]
+pre_rate = src_pop.get_firing_rate(src_state)  # [B, n_pre]
+post_v = tgt_pop.observables(tgt_state)["v_mean"]  # [B, n_post]
 
-current_dict, new_syn_state = synapse.forward(pre_rate, post_v, syn_state, dt)
+new_syn_state, local_err = integrator.step_synapse(
+    synapse, syn_state, pre_rate, post_v, dt
+)
+
+# Токи по уже обновлённым состояниям синапсов:
+current_dict = synapse.compute_current(new_syn_state, pre_rate, post_v)
 
 # Накопление токов к целевой популяции:
 syn_I[tgt] += current_dict["I_syn"]
 syn_g[tgt] += current_dict["g_syn"]
 ```
+
+В режиме `'network'` интегратор получает согласованную правую часть всей
+связанной сети (`_JointNetworkRHS`) через `step_network(...)`; токи и
+производные вычисляются по состояниям на начало шага. Схема `forward()`
+при этом не используется — она предназначена для standalone-вызовов
+(см. «Две численные схемы» в разделе TsodyksMarkramSynapse).

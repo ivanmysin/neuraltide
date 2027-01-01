@@ -1,4 +1,3 @@
-import numpy as np
 import tensorflow as tf
 
 import neuraltide
@@ -10,144 +9,130 @@ from neuraltide.populations.fokker_planck import FokkerPlanckPopulation
 class BrunelFokkerPlanck(FokkerPlanckPopulation):
     """
     Популяция ЛИФ-нейронов в приближении Фоккера–Планка (Brunel, 2000,
-    модель A: одинаковые нейроны), записанная в АБСОЛЮТНОМ
-    физиологическом фрейме (мВ).
+    модель A: одинаковые нейроны) — OU-частный случай общего FP-ядра
+    базового класса с α = μ/τ_m, β = 1/τ_m, D = σ²/(2τ_m).
 
-    Уравнение:
+    Уравнение (6) из статьи:
 
-        ∂P/∂t = D · ∂²P/∂V² − ∂/∂V [ a(V) · P ]
-
-        a(V) = [ −g_L (V − E_L) + I_syn(t) + I_inj ] / C_m
-        D    = σ_I² / (2 C_m²)
-
-    Единицы: V в мВ, t в мс, C_m в мкФ/см², g_L в мС/см²,
-    I_syn и I_inj в мкА/см², σ_I в мкА/см², D в мВ²/мс.
+        τ_m · ∂P/∂t = (σ²(t)/2) · ∂²P/∂V²
+                      + ∂/∂V [ (V − μ(t)) · P ]
 
     Граничные условия:
-        - V_th: поглощающая граница, P(V_th, t) = 0; частота разрядов —
-          поток через порог:
-              ν = a(V_th) P(V_th−) + D ∂P/∂V |_{V_th−}
-          (для a ≥ 0; при a < 0 остаётся только диффузионный член);
-        - V_reset: отражающая граница; поток ν(t−τ_rp) реинжектируется
-          в точку сброса;
-        - рефрактерная масса p_r(t) = ∫_{t−τ_rp}^{t} ν(u) du;
-        - нормировка ∫P dV + p_r = 1.
+        - порог v_theta: поглощающая граница, P(θ, t) = 0;
+          частота разрядов ν(t) — поток через порог:
+              ν = −(σ²/(2·τ_m)) · ∂P/∂V |_{V=θ}   (уравнения (9), (12) из FP.md)
+        - v_reset: реинжекция потока ν(t − τ_rp) в точке сброса
+          (уравнение (10));
+        - рефрактерная масса p_r(t) = ∫_{t−τ_rp}^{t} ν(u) du
+          (уравнение (12));
+        - нормировка: ∫P(V,t)dV + p_r(t) = 1.
 
-    Связь с сетью: I_syn — суммарный синаптический ток в мкА/см².
-    Если синапс задан в физиологических единицах (gsyn в мС/см²,
-    e_r в мВ), произведение gsyn·(e_r − V) уже даёт мкА/см², поэтому
-    никакого пересчёта не требуется.
+    Связь с сетью (по умолчанию):
+        μ(t) = mu_0 + I_syn(t)   — синаптический ток (мВ) добавляется
+                                   к дрейфу;
+        σ²(t) = sigma_ext²       — параметр.
 
-    Численная схема: полностью неявный (backward Euler) upwind
-    конечно-объёмный шаг. Матрица I − dt·L — M-матрица, поэтому схема
-    безусловно устойчива и сохраняет массу и положительность при любом
-    dt. Внутри `derivatives` решается трёхдиагональная система, а
-    возвращается эффективная производная (P_new − P)/dt; это делает
-    шаг точным для `EulerIntegrator` и не требует CFL-субшагов.
-    Используйте `EulerIntegrator` (Heun/RK4 с этой популяцией
-    некорректны).
+    Дискретизация — конечно-объёмная схема базового класса: диффузия —
+    центральные разности, дрейф — против потока (upwind); на последней
+    грани (у порога) адвективный член отключён, что соответствует
+    P(θ) = 0. Задержка рефрактерности ν(t − τ_rp) хранится в кольцевом
+    буфере из n_delay = τ_rp/dt шагов; поэтому производная буфера корректна
+    для метода Эйлера (рекомендуется EulerIntegrator или HeunIntegrator).
 
     Состояние: [P, p_r, nu_buf]:
-        P:      [B, grid_size] — плотность вероятности на сетке V;
-        p_r:    [B, 1]         — рефрактерная масса;
-        nu_buf: [B, n_delay]   — история ν (1/мс), буфер задержки.
+        P:      [1, grid_size] — плотность вероятности на сетке V;
+        p_r:    [1, 1]         — рефрактерная масса;
+        nu_buf: [1, n_delay]   — история ν (1/мс), буфер задержки.
 
     Параметры (params):
-        C_m:      удельная ёмкость мембраны (мкФ/см²);
-        g_L:      проводимость утечки (мС/см²);
-        E_L:      потенциал утечки (мВ);
-        V_th:     порог (мВ);
-        V_reset:  потенциал сброса (мВ);
-        tau_rp:   рефрактерный период (мс);
-        I_inj:    тонический ток (мкА/см²), по умолчанию 0;
-        sigma_I:  амплитуда белого шума тока (мкА/см²), по умолчанию 0.30.
-
-    Канонические физиологические значения:
-        C_m = 1, g_L = 0.1 (τ_m = 10 мс), E_L = V_reset = −60 мВ,
-        V_th = −45 мВ, tau_rp = 2 мс, sigma_I = 0.30 мкА/см².
+        tau_m:      мембранная постоянная времени (мс);
+        v_theta:    пороговый потенциал (мВ);
+        v_reset:    потенциал сброса (мВ);
+        tau_rp:     рефрактерный период (мс);
+        mu_0:       средний дрейф в покое (мВ);
+        sigma_ext:  стандартное отклонение шума (мВ).
 
     Пример:
         pop = BrunelFokkerPlanck(
             dt=0.5,
             params={
-                "C_m":     {"value": 1.0,   "trainable": False},
-                "g_L":     {"value": 0.1,   "trainable": False},
-                "E_L":     {"value": -60.0, "trainable": False},
-                "V_th":    {"value": -45.0, "trainable": False},
-                "V_reset": {"value": -60.0, "trainable": False},
-                "tau_rp":  {"value": 2.0,   "trainable": False},
-                "I_inj":   {"value": 0.9,   "trainable": False},
-                "sigma_I": {"value": 0.30,  "trainable": False},
+                'tau_m':      {'value': 20.0, 'trainable': False},
+                'v_theta':    {'value': 20.0, 'trainable': False},
+                'v_reset':    {'value': 10.0, 'trainable': False},
+                'tau_rp':     {'value': 2.0,  'trainable': False},
+                'mu_0':       {'value': 20.0, 'trainable': True,
+                               'min': 0.0, 'max': 40.0},
+                'sigma_ext':  {'value': 2.0,  'trainable': True,
+                               'min': 0.1, 'max': 6.0},
             },
             grid_size=300,
+            v_min=-80.0,
         )
     """
-
-    _DEFAULTS = {
-        "I_inj": 0.0,
-        "sigma_I": 0.30,
-        # NMDA voltage dependence (Mg block).  Defaults are the canonical
-        # Jahr-Stevens values; g_nmda itself arrives through the graph.
-        "E_NMDA": 0.0,
-        "Mg": 1.0,
-        "gamma_Mg": 0.062,
-    }
 
     def __init__(
         self,
         dt: float,
         params: dict,
         grid_size: int = 300,
+        v_min: float = -100.0,
         name: str = "brunel_fokker_planck",
         **kwargs,
     ):
-        # Копия, чтобы не мутировать переданный словарь при добавлении
-        # необязательных параметров.
-        params = dict(params)
-        for key, default in self._DEFAULTS.items():
-            if key not in params:
-                params[key] = {"value": default, "trainable": False}
         self._params = params
         self._validate_params(params)
 
-        v_reset = self._param_value(params["V_reset"])
-        v_theta = self._param_value(params["V_th"])
-        if v_theta <= v_reset:
-            raise ValueError(
-                "BrunelFokkerPlanck: V_th must be greater than V_reset, "
-                f"got V_th={v_theta}, V_reset={v_reset}"
-            )
-
+        # Порог задаётся параметром, поэтому сетка строится до super().__init__
+        v_theta = float(
+            params["v_theta"]["value"]
+            if isinstance(params["v_theta"], dict)
+            else params["v_theta"]
+        )
         super().__init__(
             n_units=1,
             dt=dt,
             grid_size=grid_size,
-            v_min=v_reset,
+            v_min=v_min,
             v_max=v_theta,
             name=name,
             **kwargs,
         )
 
-        self.C_m = self._make_param(self._params, "C_m")
-        self.g_L = self._make_param(self._params, "g_L")
-        self.E_L = self._make_param(self._params, "E_L")
-        self.V_th = self._make_param(self._params, "V_th")
-        self.V_reset = self._make_param(self._params, "V_reset")
+        self.tau_m = self._make_param(self._params, "tau_m")
+        self.v_theta = self._make_param(self._params, "v_theta")
+        self.v_reset = self._make_param(self._params, "v_reset")
         self.tau_rp = self._make_param(self._params, "tau_rp")
-        self.I_inj = self._make_param(self._params, "I_inj")
-        self.sigma_I = self._make_param(self._params, "sigma_I")
-        self.E_NMDA = self._make_param(self._params, "E_NMDA")
-        self.Mg = self._make_param(self._params, "Mg")
-        self.gamma_Mg = self._make_param(self._params, "gamma_Mg")
+        self.mu_0 = self._make_param(self._params, "mu_0")
+        self.sigma_ext = self._make_param(self._params, "sigma_ext")
 
-        # Сброс совпадает с нижней границей сетки. Если V_reset
-        # trainable, индекс всё равно фиксируется: сетка строится по
-        # значению из params, а не по переменной.
-        self._reset_index = 0
+        # Индекс узла сетки, ближайшего к v_reset
+        reset_v = self._params["v_reset"]
+        reset_v = reset_v["value"] if isinstance(reset_v, dict) else reset_v
+        self._reset_index = round((float(reset_v) - v_min) / self.dV)
+        self._reset_index = min(max(self._reset_index, 0), grid_size - 2)
 
         # Длина буфера задержки рефрактерности (в шагах dt)
-        rp = self._param_value(self._params["tau_rp"])
+        rp = self._params["tau_rp"]
+        rp = rp["value"] if isinstance(rp, dict) else rp
         self._n_delay = max(1, round(float(rp) / dt))
+
+        # Внутреннее субшагивание для устойчивости явной конечно-объёмной
+        # схемы: ограничения Куранта по диффузии и по дрейфу (худший случай
+        # |βV − α| ≤ β·span при μ внутри сетки; D = σ²/(2τ), β = 1/τ).
+        tau_v = float(
+            self._params["tau_m"]["value"]
+            if isinstance(self._params["tau_m"], dict)
+            else self._params["tau_m"]
+        )
+        sig_v = float(
+            self._params["sigma_ext"]["value"]
+            if isinstance(self._params["sigma_ext"], dict)
+            else self._params["sigma_ext"]
+        )
+        D0 = sig_v * sig_v / (2.0 * tau_v)
+        beta0 = 1.0 / tau_v
+        span = v_theta - v_min
+        self._n_sub, self._dt_sub = self._cfl_substepping(dt, self.dV, D0, beta0, span)
 
         self.state_size = [
             tf.TensorShape([1, self.grid_size]),
@@ -156,207 +141,69 @@ class BrunelFokkerPlanck(FokkerPlanckPopulation):
         ]
 
         dtype = neuraltide.config.get_dtype()
-        self._v_grid = self._v_grid_or_linspace(dtype)
         self._inject_mask = tf.one_hot(self._reset_index, self.grid_size, dtype=dtype)[
             tf.newaxis, :
         ]
 
     @staticmethod
-    def _param_value(spec) -> float:
-        return float(spec["value"] if isinstance(spec, dict) else spec)
-
-    @classmethod
-    def _validate_params(cls, params: dict) -> None:
-        required = ["C_m", "g_L", "E_L", "V_th", "V_reset", "tau_rp"]
+    def _validate_params(params: dict) -> None:
+        required = ["tau_m", "v_theta", "v_reset", "tau_rp", "mu_0", "sigma_ext"]
         for name in required:
             if name not in params:
                 raise ValueError(
                     f"BrunelFokkerPlanck: required parameter '{name}' "
                     f"not found in params."
                 )
-        if cls._param_value(params["C_m"]) <= 0.0:
-            raise ValueError("BrunelFokkerPlanck: C_m must be positive")
-        if cls._param_value(params["g_L"]) <= 0.0:
-            raise ValueError("BrunelFokkerPlanck: g_L must be positive")
-        if cls._param_value(params["sigma_I"]) < 0.0:
-            raise ValueError("BrunelFokkerPlanck: sigma_I must be non-negative")
 
-    # ------------------------------------------------------------------ #
-    # Физиология
-    # ------------------------------------------------------------------ #
-
-    def nmda_block(self, v_grid: TensorType) -> TensorType:
-        """B(V) = 1 / (1 + (Mg/3.57) exp(−γ V)) — Mg²⁺-блок (V в мВ)."""
-        dtype = neuraltide.config.get_dtype()
-        mg = tf.cast(self.Mg[0], dtype)
-        gamma = tf.cast(self.gamma_Mg[0], dtype)
-        return 1.0 / (1.0 + (mg / 3.57) * tf.exp(-gamma * v_grid))
-
-    def drift(
+    def _fp_coefficients(
         self,
-        v_grid: TensorType,
-        i_syn: TensorType,
-        g_nmda: TensorType | None = None,
-    ) -> TensorType:
-        """d V/dt (мВ/мс) как функция V и синаптических входов.
-
-        Args:
-            v_grid: [1, grid_size] — потенциалы сетки, мВ.
-            i_syn:  [B, 1] — суммарный синаптический ток AMPA/GABA,
-                    мкА/см² (посчитан синапсами при v_mean).
-            g_nmda: [B, 1] — пре-блочная NMDA-проводимость, мС/см².
-                    Если задана, Mg-блок B(V) усредняется по P(V) внутри
-                    FP-решателя, а не вычисляется при <V>.
-
-        Returns:
-            [B, grid_size] — дрейф a(V), мВ/мс.
-        """
-        dtype = neuraltide.config.get_dtype()
-        c_m = tf.cast(self.C_m[0], dtype)
-        g_l = tf.cast(self.g_L[0], dtype)
-        e_l = tf.cast(self.E_L[0], dtype)
-        i_inj = tf.cast(self.I_inj[0], dtype)
-        i_syn = tf.cast(i_syn, dtype)
-        a = (-g_l * (v_grid - e_l) + i_inj + i_syn) / c_m
-        if g_nmda is not None:
-            g_nmda = tf.cast(g_nmda, dtype)
-            e_nmda = tf.cast(self.E_NMDA[0], dtype)
-            b = self.nmda_block(v_grid)
-            a = a + g_nmda * b * (e_nmda - v_grid) / c_m
-        return a
-
-    def diffusion(self) -> TensorType:
-        """D = σ_I² / (2 C_m²), мВ²/мс."""
-        dtype = neuraltide.config.get_dtype()
-        c_m = tf.cast(self.C_m[0], dtype)
-        sigma = tf.cast(self.sigma_I[0], dtype)
-        return sigma * sigma / (2.0 * c_m * c_m)
-
-    def _operator_diagonals(
-        self, a: TensorType, d: TensorType
+        total_synaptic_input: dict[str, TensorType],
+        dtype: tf.DType,
     ) -> tuple[TensorType, TensorType, TensorType]:
-        """Диагонали оператора L: dP/dt = L P (upwind + диффузия).
+        """α = μ/τ_m [B], β = 1/τ_m, D = σ²/(2τ_m)."""
+        tau = tf.cast(self.tau_m[0], dtype)
+        beta = 1.0 / tau
+        D = self._sigma2_over_2tau(dtype)
+        I_syn = total_synaptic_input["I_syn"]
+        # Синаптический вход per-batch: [B, 1] -> [B]
+        mu = tf.cast(self.mu_0[0], dtype) + tf.cast(I_syn[:, 0], dtype)
+        return mu / tau, beta, D
 
-        Возвращает (low, diag, up) полной длины [B, M] в компактной
-        конвенции `tf.linalg.tridiagonal_solve`: low[j] = L[j+1, j],
-        diag[j] = L[j, j], up[j] = L[j−1, j] (up[0] и low[-1] не
-        используются).
-        """
-        dtype = neuraltide.config.get_dtype()
-        dV = tf.constant(self.dV, dtype=dtype)
-        # Скорости на гранях: [B, M-1]
-        af = 0.5 * (a[:, 1:] + a[:, :-1])
-        ci = tf.where(af >= 0.0, af, 0.0) + d / dV
-        c1 = tf.where(af < 0.0, af, 0.0) - d / dV
-        zero = tf.zeros_like(a[:, :1])
-
-        # diag[:-1] += -ci/dV; up[:-1] += -c1/dV
-        diag = tf.concat([-ci / dV, zero], axis=1)
-        up = tf.concat([-c1 / dV, zero], axis=1)
-        # low[1:] += ci/dV; diag[1:] += c1/dV
-        low = tf.concat([zero, ci / dV], axis=1)
-        diag = diag + tf.concat([zero, c1 / dV], axis=1)
-        return low, diag, up
-
-    # ------------------------------------------------------------------ #
-    # Состояние
-    # ------------------------------------------------------------------ #
+    def _sigma2_over_2tau(self, dtype) -> TensorType:
+        sigma = tf.cast(self.sigma_ext[0], dtype)
+        tau = tf.cast(self.tau_m[0], dtype)
+        return sigma * sigma / (2.0 * tau)
 
     def get_initial_state(self, batch_size: int = 1) -> StateList:
         dtype = neuraltide.config.get_dtype()
-        tau_m = self.C_m[0] / self.g_L[0]
-        sigma_v = tf.sqrt(tf.maximum(2.0 * self.diffusion() * tau_m, 1e-6))
-        center = tf.cast(self.E_L[0], dtype)
-        P = self._gaussian_initial_state(center, sigma_v)
+        mu0 = tf.cast(self.mu_0[0], dtype)
+        sigma = tf.cast(self.sigma_ext[0], dtype)
+        # Центр начального распределения — внутри сетки, даже если
+        # mu_0 > v_theta (режим выше порога)
+        center = tf.minimum(mu0, tf.cast(self.v_theta[0], dtype) - 3.0 * sigma)
+        # Per-sample P [1, grid] -> broadcast на батч.
+        P = self._gaussian_initial_state(center, sigma)
         P = tf.broadcast_to(P, [batch_size, self.grid_size])
         p_r = tf.zeros([batch_size, 1], dtype=dtype)
         nu_buf = tf.zeros([batch_size, self._n_delay], dtype=dtype)
         return [P, p_r, nu_buf]
 
-    def derivatives(
-        self,
-        state: StateList,
-        total_synaptic_input: dict[str, TensorType],
-    ) -> StateList:
-        P, p_r, nu_buf = state
-        I_syn = total_synaptic_input["I_syn"]
-        g_nmda = total_synaptic_input.get("g_nmda")
-
-        dtype = neuraltide.config.get_dtype()
-        dV = tf.constant(self.dV, dtype=dtype)
-        dt = tf.constant(self.dt, dtype=dtype)
-        d = self.diffusion()
-        if g_nmda is None:
-            g_nmda = tf.zeros([tf.shape(P)[0], 1], dtype=dtype)
-        a = self.drift(self._v_grid, I_syn, g_nmda)
-
-        low, diag, up = self._operator_diagonals(a, d)
-        batch = tf.shape(P)[0]
-        zero = tf.zeros([batch, 1], dtype=dtype)
-        one = tf.ones([batch, 1], dtype=dtype)
-
-        # A = I − dt·L. `low/diag/up` — в конвенции scipy banded
-        # (up[j] = L[j, j+1], low[j] = L[j, j−1-сдвиг]); tf.linalg
-        # .tridiagonal_solve в compact-формате ожидает super с выравниванием
-        # влево и sub с выравниванием вправо. Переводим явно.
-        m = self.grid_size
-        super_a = tf.concat(
-            [-dt * up[:, : m - 2], tf.zeros([batch, 2], dtype=dtype)], axis=1
-        )
-        diag_a = tf.concat(
-            [1.0 - dt * diag[:, : m - 1], one], axis=1
-        )
-        # A[M-1, M-2] = 0 (пороговая строка не зависит от P[-2]).
-        sub_a = tf.concat(
-            [
-                zero,
-                -dt * low[:, 1 : m - 1],
-                tf.zeros([batch, 1], dtype=dtype),
-            ],
-            axis=1,
-        )
-        diagonals = tf.stack([super_a, diag_a, sub_a], axis=1)
-
-        nu_delayed = nu_buf[:, 0:1]
-        rhs = P + dt * nu_delayed / dV * self._inject_mask
-        rhs = tf.concat([rhs[:, :-1], zero], axis=1)
-
-        P_new = tf.linalg.tridiagonal_solve(
-            diagonals, rhs[..., tf.newaxis], partial_pivoting=False
-        )[..., 0]
-        P_new = tf.maximum(P_new, 0.0)
-        P_new = tf.concat([P_new[:, :-1], zero], axis=1)
-
-        # Поток через порог: адвекция (upwind) + диффузия.
-        a_last = 0.5 * (a[:, -1] + a[:, -2])
-        P_up = tf.where(a_last >= 0.0, P_new[:, -2], 0.0)
-        J_out = a_last * P_up + d * (P_new[:, -2] - P_new[:, -1]) / dV
-        nu_now = tf.maximum(J_out, 0.0)[:, tf.newaxis]
-
-        p_r_new = tf.maximum(p_r + dt * (nu_now - nu_delayed), 0.0)
-        nu_buf_new = tf.concat([nu_buf[:, 1:], nu_now], axis=1)
-
-        # Эффективная производная: шаг Эйлера даёт ровно новое состояние.
-        dP = (P_new - P) / dt
-        dp_r = (p_r_new - p_r) / dt
-        dbuf = (nu_buf_new - nu_buf) / dt
-        return [dP, dp_r, dbuf]
-
     def get_firing_rate(self, state: StateList) -> TensorType:
-        """Частота (Гц) — последний поток через порог в буфере ν (1/мс).
-
-        Индексация через `...` поддерживает как состояние [B, ...], так и
-        стек скана [T, B, ...].
-        """
-        return 1000.0 * state[2][..., -1:]
+        dtype = neuraltide.config.get_dtype()
+        D = self._sigma2_over_2tau(dtype)
+        nu_ms = self._threshold_flux(state[0], D, self.dV)
+        return 1000.0 * nu_ms  # 1/мс → Гц, shape [..., 1]
 
     def observables(self, state: StateList) -> dict[str, TensorType]:
         dtype = neuraltide.config.get_dtype()
         P = state[0]
         dV = tf.constant(self.dV, dtype=dtype)
-        mass = tf.reduce_sum(P, axis=-1) * dV
-        v_mean = tf.reduce_sum(self._v_grid * P, axis=-1) * dV / tf.maximum(
-            mass, 1e-9
+        # Средний V активной (не рефрактерной) массы — per-batch.
+        active_mass = tf.reduce_sum(P, axis=-1) * dV  # [B]
+        v_mean = (
+            tf.reduce_sum(self._v_grid * P, axis=-1)
+            * dV
+            / tf.maximum(active_mass, 1e-9)
         )
         return {
             "firing_rate": self.get_firing_rate(state),
@@ -367,34 +214,22 @@ class BrunelFokkerPlanck(FokkerPlanckPopulation):
     @property
     def parameter_spec(self) -> dict[str, dict[str, any]]:
         return {
-            "C_m": {
+            "tau_m": {
                 "shape": (1,),
-                "trainable": self.C_m.trainable,
-                "constraint": self._constraint_name(self.C_m),
-                "units": "uF/cm^2",
+                "trainable": self.tau_m.trainable,
+                "constraint": self._constraint_name(self.tau_m),
+                "units": "ms",
             },
-            "g_L": {
+            "v_theta": {
                 "shape": (1,),
-                "trainable": self.g_L.trainable,
-                "constraint": self._constraint_name(self.g_L),
-                "units": "mS/cm^2",
-            },
-            "E_L": {
-                "shape": (1,),
-                "trainable": self.E_L.trainable,
-                "constraint": self._constraint_name(self.E_L),
+                "trainable": self.v_theta.trainable,
+                "constraint": self._constraint_name(self.v_theta),
                 "units": "mV",
             },
-            "V_th": {
+            "v_reset": {
                 "shape": (1,),
-                "trainable": self.V_th.trainable,
-                "constraint": self._constraint_name(self.V_th),
-                "units": "mV",
-            },
-            "V_reset": {
-                "shape": (1,),
-                "trainable": self.V_reset.trainable,
-                "constraint": self._constraint_name(self.V_reset),
+                "trainable": self.v_reset.trainable,
+                "constraint": self._constraint_name(self.v_reset),
                 "units": "mV",
             },
             "tau_rp": {
@@ -403,35 +238,17 @@ class BrunelFokkerPlanck(FokkerPlanckPopulation):
                 "constraint": self._constraint_name(self.tau_rp),
                 "units": "ms",
             },
-            "I_inj": {
+            "mu_0": {
                 "shape": (1,),
-                "trainable": self.I_inj.trainable,
-                "constraint": self._constraint_name(self.I_inj),
-                "units": "uA/cm^2",
-            },
-            "sigma_I": {
-                "shape": (1,),
-                "trainable": self.sigma_I.trainable,
-                "constraint": self._constraint_name(self.sigma_I),
-                "units": "uA/cm^2",
-            },
-            "E_NMDA": {
-                "shape": (1,),
-                "trainable": self.E_NMDA.trainable,
-                "constraint": self._constraint_name(self.E_NMDA),
+                "trainable": self.mu_0.trainable,
+                "constraint": self._constraint_name(self.mu_0),
                 "units": "mV",
             },
-            "Mg": {
+            "sigma_ext": {
                 "shape": (1,),
-                "trainable": self.Mg.trainable,
-                "constraint": self._constraint_name(self.Mg),
-                "units": "mM",
-            },
-            "gamma_Mg": {
-                "shape": (1,),
-                "trainable": self.gamma_Mg.trainable,
-                "constraint": self._constraint_name(self.gamma_Mg),
-                "units": "1/mV",
+                "trainable": self.sigma_ext.trainable,
+                "constraint": self._constraint_name(self.sigma_ext),
+                "units": "mV",
             },
         }
 
