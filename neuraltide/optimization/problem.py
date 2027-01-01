@@ -360,7 +360,8 @@ class CalibrationProblem:
         chunk_length: None (default) — целый прогон одним сканом; иначе
             чанкованный прогон сегментами длины chunk_length с памятью
             градиента O(chunk_length) (см. NetworkRNN.call). Несовместим с
-            grad_mode='adjoint' (adjoint имеет собственную память O(1)).
+            grad_mode='adjoint' (adjoint хранит O(T) стекированных состояний;
+            O(1) по T — только его локальные графы шага).
         chunk_grad: 'checkpointed' (default, точный BPTT с пересчётом
             сегментов) | 'truncated' (дёшево, градиент смещён).
         compiled: если True, value_and_gradient / evaluate / residual
@@ -417,8 +418,8 @@ class CalibrationProblem:
         if grad_mode == "adjoint" and chunk_length is not None:
             raise ValueError(
                 "CalibrationProblem: chunk_length с grad_mode='adjoint' "
-                "не поддержан (adjoint имеет собственную память O(1); "
-                "смешение не реализовано). Используйте grad_mode='bptt' "
+                "не поддержан (adjoint хранит O(T) состояний; смешение "
+                "не реализовано). Используйте grad_mode='bptt' "
                 "или chunk_length=None."
             )
         if chunk_length is not None and chunk_grad not in (

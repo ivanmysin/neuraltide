@@ -60,8 +60,8 @@ class Trainer:
         chunk_length: None (default) — целый прогон одним сканом; иначе
             чанкованный прогон сегментами длины chunk_length с памятью
             градиента O(chunk_length) (см. NetworkRNN.call). Несовместим
-            с grad_method='adjoint' (ValueError: adjoint имеет собственную
-            память O(1)).
+            с grad_method='adjoint' (ValueError: adjoint хранит O(T)
+            стекированных состояний; O(1) по T — только локальные графы шага).
         chunk_grad: 'checkpointed' (default, точный BPTT с пересчётом
             сегментов) | 'truncated' (дёшево, градиент смещён).
     """
@@ -93,8 +93,8 @@ class Trainer:
         if grad_method == "adjoint" and chunk_length is not None:
             raise ValueError(
                 "chunk_length с grad_method='adjoint' не поддержан: "
-                "adjoint имеет собственную память O(1) и смешение с "
-                "чанкингом не реализовано. Используйте grad_method='bptt' "
+                "adjoint хранит O(T) состояний, а смешение с чанкингом "
+                "не реализовано. Используйте grad_method='bptt' "
                 "или chunk_length=None."
             )
         if chunk_length is not None and chunk_grad not in (

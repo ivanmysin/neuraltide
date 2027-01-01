@@ -416,8 +416,9 @@ augmented Lagrangian). Residual-раскладка `r = [r_data; √w·gap_k]` �
 `0->1, 1->2, ...` и `finalize`/`to_single_shooting_problem` сохраняются
 (single shooting стартует из base state). `initialize_from_single_shooting`
 не создаёт переменные для фиксированного сегмента 0.
-`BrunelFokkerPlanck` не поддерживается (буфер задержки и CFL-субшагивание
-несовместимы с точной сегментацией) — честный `NotImplementedError`.
+`BrunelFokkerPlanck` и `PhysioLIFPopulation` не поддерживаются (буфер
+задержки и CFL-субшагивание несовместимы с точной сегментацией) — честный
+`NotImplementedError`.
 
 ## Continuation-расписания (`schedules`)
 
@@ -849,8 +850,9 @@ XLA-поверх (проверено на TF 2.21: градиент под XLA �
 `Trainer(chunk_length=...)`, `CalibrationProblem`/`MultiExperimentProblem`
 (`chunk_length=...`; view-хелперы наследуют — срез чанкуется внутри себя);
 `return_rates=False` для predict-only без конкатенации rates.
-Несовместимости: `grad_method='adjoint'` (у adjoint собственная память
-O(1) — ValueError); чанкинг требует статической длины T; XLA-путь
+Несовместимости: `grad_method='adjoint'` (ValueError; adjoint хранит
+стекированные состояния O(T), а O(1) по T относится только к его локальным
+графам шага/Python-объектам); чанкинг требует статической длины T; XLA-путь
 (`jit_compile`) с чанкингом не валидирован. stability-штраф чанкованного
 прогона — взвешенное среднее сегментных итогов Σ(stab_k·L_k)/T; при
 `stability_penalty_weight>0` результат зависит от разбиения (в отличие
@@ -864,8 +866,9 @@ weight=0 (default).
   «Компилируемый режим (tf.function)» выше;
 - **Batch сети B>1**: `NetworkRNN` поддерживает произвольный
   батч (состояния `[B, n]`, синапсы `[B, n_pre, n_post]`); один батч-прогон
-  эквивалентен B индивидуальным с общим протоколом (значения и градиенты).
-  Все слоты батча исполняют один и тот же протокол; `InputPopulation`
+  эквивалентен B индивидуальным (значения и градиенты). Длина T и ширина
+  входных каналов общие, а значения `t_sequence`/`inputs` и начальные
+  состояния могут различаться по слотам; `InputPopulation`
   внутри полного скана не поддержан; split-шаги жёстких интеграторов
   (`Rosenbrock`/`IMEX`/`Exponential` population step) — только batch=1.
   Пакетная оценка кандидатов optimization-слоя по-прежнему послойная
@@ -900,6 +903,8 @@ weight=0 (default).
   условий нет); инициализация shooting-состояний `x0s/*` из данных не
   реализована — доступен только перенос `initialize_from_single_shooting()`;
   `MultipleShootingProblem` строится только поверх `CalibrationProblem`;
+  `BrunelFokkerPlanck` и `PhysioLIFPopulation` не поддерживаются из-за
+  буфера задержки и CFL-субшагивания (`NotImplementedError`);
 - **FIM по якобиану**: `compute_fim` принимает готовый `JacobianResult`;
   качество FIM — качество J (forward sensitivities либо конечные разности);
   интервалы профиля — для гауссова шума с известной sigma, для huber/robust

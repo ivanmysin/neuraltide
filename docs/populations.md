@@ -248,7 +248,7 @@ state_size = [
 
 ### Концепция
 
-Модель описывает эволюцию распределения вероятностей потенциалов на дискретной сетке. Пользователь наследует класс и реализует `derivatives()` с дискретизованным оператором Фоккера-Планка.
+Модель описывает эволюцию распределения вероятностей потенциалов на дискретной сетке. Базовое ядро уже реализует консервативную схему `derivatives()` для состояний `[P, p_r, nu_buf]`. Подкласс обязан реализовать `_fp_coefficients()` (коэффициенты `alpha`, `beta`, `D`) и `get_initial_state()`; валидное начальное распределение можно построить через `_gaussian_initial_state(center, sigma)`.
 
 ### Конструктор
 
@@ -273,11 +273,28 @@ FokkerPlanckPopulation(
 
 ### Состояние
 
+Базовое ядро работает с тремя слотами; их формы и длину буфера задаёт подкласс:
+
 ```python
-state_size = [tf.TensorShape([1, grid_size])]  # P(V)
+state_size = [
+    tf.TensorShape([1, grid_size]),  # P(V)
+    tf.TensorShape([1, 1]),  # p_r
+    tf.TensorShape([1, n_delay]),  # nu_buf
+]
 ```
 
 ### Методы
+
+#### `_fp_coefficients(total_synaptic_input, dtype)`
+
+Обязательный hook подкласса. Возвращает `(alpha, beta, D)`: `alpha` формы
+`[B]`, скалярные `beta` и `D` для affine-дрейфа `beta * V - alpha`.
+
+#### `get_initial_state(batch_size=1)`
+
+Обязательный hook подкласса. Возвращает `[P, p_r, nu_buf]` с батч-осью.
+Для `P` можно использовать нормированную гауссиану
+`self._gaussian_initial_state(center, sigma)` с обнулённым узлом порога.
 
 #### `get_boundary_flux(P, dV)`
 
@@ -289,27 +306,50 @@ J_out = -D * dP/dV|_{V=V_threshold}
 
 ### Пример: создание собственной Fokker-Planck модели
 
+Минимальный подкласс без реинжекции; `D=1` соответствует коэффициенту,
+используемому унаследованным `get_firing_rate()`:
+
 ```python
 class LeakyIF(FokkerPlanckPopulation):
-    def __init__(self, n_units: int, dt: float, params: dict, **kwargs):
-        super().__init__(n_units=n_units, dt=dt, **kwargs)
+    def __init__(self, dt: float, grid_size: int = 100, **kwargs):
+        super().__init__(
+            n_units=1,
+            dt=dt,
+            grid_size=grid_size,
+            v_min=-5.0,
+            v_max=5.0,
+            **kwargs,
+        )
+        self.state_size = [
+            tf.TensorShape([1, grid_size]),
+            tf.TensorShape([1, 1]),
+            tf.TensorShape([1, 1]),
+        ]
+        self._n_sub, self._dt_sub = self._cfl_substepping(
+            dt, self.dV, D=1.0, beta=0.1, drift_span=self.v_max - self.v_min
+        )
 
-        self.v_reset = self._make_param(params, "v_reset")
-        self.v_thresh = self._make_param(params, "v_thresh")
-        self.tau_m = self._make_param(params, "tau_m")
+    def _fp_coefficients(self, total_synaptic_input, dtype):
+        alpha = total_synaptic_input["I_syn"][:, 0]
+        beta = tf.constant(0.1, dtype=dtype)
+        D = tf.constant(1.0, dtype=dtype)
+        return alpha, beta, D
 
-    def derivatives(self, state, total_synaptic_input):
-        P = state[0]
-        I_syn = total_synaptic_input["I_syn"]
+    def get_initial_state(self, batch_size=1):
+        dtype = neuraltide.config.get_dtype()
+        P = self._gaussian_initial_state(
+            center=tf.constant(0.0, dtype=dtype),
+            sigma=tf.constant(1.0, dtype=dtype),
+        )
+        P = tf.broadcast_to(P, [batch_size, self.grid_size])
+        return [
+            P,
+            tf.zeros([batch_size, 1], dtype=dtype),
+            tf.zeros([batch_size, 1], dtype=dtype),
+        ]
 
-        # Дискретизованный оператор Фоккера-Планка
-        # ... (реализация пользователя)
-
-        return [dPdt]
-
-    def get_firing_rate(self, state):
-        P = state[0]
-        return self.get_boundary_flux(P, self.dV)
+    def call(self, t, extra_inputs=None):
+        raise NotImplementedError
 ```
 
 ---
@@ -518,10 +558,14 @@ grid 250) и 3.937% (suprathreshold, grid 500). Готовый сценарий 
 
 ### Интегратор
 
-Как у `BrunelFokkerPlanck`: только split-режим с
-`EulerIntegrator`/`HeunIntegrator` — буфер задержки `ν(t − τ_rp)` точен
-для Эйлера; network-wide режим не поддержан. Dynamic CFL выполняется
-внутри `derivatives()` и не заменяет внешний интегратор.
+Поддержаны split- и network-wide режимы с
+`EulerIntegrator`/`HeunIntegrator`; сдвиг буфера задержки `ν(t − τ_rp)`
+точен для Эйлера. BPTT и discrete adjoint работают в обоих режимах. Для
+network-wide действуют общие ограничения: `stability_loss == 0`, внешние
+входы фиксируются на шаге (zero-order hold), AdaptiveRK/IMEX/Exponential
+не поддерживают единый шаг, а RK4/Rosenbrock для этой FP-модели не
+предназначены. Dynamic CFL выполняется внутри `derivatives()` и не заменяет
+внешний интегратор.
 
 ### Состояние
 

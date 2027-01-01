@@ -4,13 +4,13 @@ Example: Compare gradients computed via BPTT vs Adjoint (discrete adjoint backwa
 This example demonstrates:
 1. Creating a network with trainable parameters
 2. Computing gradients via standard BPTT (tf.GradientTape over entire sequence)
-3. Computing gradients via discrete adjoint backward_pass (O(1) graph memory)
+3. Computing gradients via discrete adjoint backward_pass
 4. Comparing time, correctness, and memory footprint
 
 Key difference from BPTT:
   BPTT:    stores TF computational graph for all T steps simultaneously
-  Adjoint: stores states_sequence (plain tensors), rebuilds local graph one step at a time.
-           Peak vRAM grows as O(1) steps, not O(T).
+  Adjoint: stores T stacked states (O(T) state memory), rebuilds a local graph
+           one step at a time (O(1) local graphs/Python objects in T).
 """
 
 import gc
@@ -368,5 +368,7 @@ print(
 print()
 print("  Memory note:")
 print("    BPTT stores the full TF computational graph (scales with T).")
-print("    Adjoint stores states_sequence (plain tensors) + one local step graph.")
-print("    On GPU the vRAM difference is significant for large T.")
+print("    Adjoint stores T stacked states (O(T) state memory).")
+print("    Its local backward graphs/Python objects are O(1) in T.")
+print("    Compare measured memory on the target device; neither method is")
+print("    O(1) in total state memory.")

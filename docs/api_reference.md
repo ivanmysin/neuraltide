@@ -196,7 +196,8 @@ NetworkRNN(
 **Методы**:
 - `call(t_sequence, inputs=None, initial_state=None, training=None, chunk_length=None, chunk_grad='checkpointed', return_rates=True) -> NetworkOutput` —
   поддерживается произвольный batch B ≥ 1 (состояния `[B, n]`, токи
-  `[B, n_post]`; один батч-прогон == B индивидуальным с общим протоколом;
+  `[B, n_post]`; один батч-прогон == B индивидуальным при общих T и ширине
+  входных каналов; значения входов и начальные состояния могут различаться;
   `initial_state=None` broadcast'ит per-sample состояние на B);
   опциональный чанкинг: `chunk_length` (None — целый прогон; иначе
   сегменты длины chunk_length, carry = final_state, память градиента
@@ -360,8 +361,12 @@ PhysioLIFPopulation(
   эквивалентный population-wide закон (`Mgb=Mg/3.57`, `av_nmda=gamma_Mg`,
   `v_ref=0`, `e_r_nmda=E_NMDA`).
 
-**Состояние**: `[P, p_r, nu_buf]` (n_units = 1). Рекомендуются
-Euler/Heun; network-wide режим не поддержан.
+**Состояние**: `[P, p_r, nu_buf]` (n_units = 1). Поддержаны split- и
+network-wide режимы с `EulerIntegrator`/`HeunIntegrator`; сдвиг буфера
+задержки `ν(t − τ_rp)` точен для Эйлера. BPTT и discrete adjoint работают
+в обоих режимах. Общие ограничения network-режима: `stability_loss == 0`,
+внешние входы — zero-order hold; RK4/Rosenbrock для этой FP-модели не
+предназначены, AdaptiveRK/IMEX/Exponential network-wide шаг не поддерживают.
 
 ### InputPopulation (deprecated)
 
@@ -1190,6 +1195,7 @@ CalibrationProblem(
     compiled: bool = False,
     chunk_length: Optional[int] = None,     # чанкинг прогона (память O(L))
     chunk_grad: str = "checkpointed",       # "checkpointed" | "truncated"
+    jit_compile: bool = False,
 )
 ```
 
@@ -1200,6 +1206,9 @@ CalibrationProblem(
   numpy-сборка Evaluation остаются снаружи в eager; явное initial_state
   протокола — аргумент ядра (in-place смена отражается немедленно);
   `simulate()` и `validate()` — eager в обоих режимах.
+- `jit_compile=True` требует `compiled=True` (иначе `ValueError`) и включает
+  XLA для ядер. Флаг входит в ключ кэша и наследуется view-хелперами
+  `time_slice` / `with_objective` / `with_inputs` / `with_initial_state`.
 
 **Методы**:
 - `simulate(phi=None) -> NetworkOutput` — прямой прогон сети
@@ -1347,11 +1356,14 @@ class MultiExperimentProblem:
         vectorize=False,
         chunk_length=None,
         chunk_grad="checkpointed",
+        jit_compile=False,
     ): ...
 
     # compiled=True: отдельное скомпилированное ядро на обучающий
     # эксперимент (см. CalibrationProblem), суммы потерь/градиентов —
-    # eager-сложение снаружи; simulate/validate — eager в обоих режимах
+    # eager-сложение снаружи; simulate/validate — eager в обоих режимах.
+    # jit_compile=True требует compiled=True (иначе ValueError), входит
+    # в ключ кэша и наследуется view-хелперами вместе с compiled/chunking.
     # vectorize=True: обучающие эксперименты одним батч-прогоном
     # (одинаковые T и профиль входов обязательны). Потеря/градиент —
     # СРЕДНЕЕ по экспериментам (цикловой режим — сумма): переключение режимов
@@ -1497,7 +1509,9 @@ Residual-раскладка `r = [r_data; √w·gap_k]`, `0.5·‖r‖² == loss
 `fix_first_segment=True` закрепляет сегмент 0 за начальным состоянием
 базовой задачи: записей `x0s/0/...` нет, размерность φ меньше на число
 слотов первого сегмента, стыки и `finalize` сохраняются.
-`BrunelFokkerPlanck` не поддерживается (`NotImplementedError`).
+`BrunelFokkerPlanck` и `PhysioLIFPopulation` не поддерживаются
+(`NotImplementedError`): буфер задержки и CFL-субшагивание несовместимы
+с точной сегментацией.
 
 ### Стратегии и расписания
 

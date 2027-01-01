@@ -168,9 +168,10 @@ out2 = network(t_seq, inputs=inputs, initial_state=out1.final_state)
   «горячем» старте из середины эксперимента учитывайте и его.
 - Пакетные прогоны (batch B > 1) поддержаны: состояния популяций —
   `[B, n_units]`, синапсов — `[B, n_pre, n_post]`, а `initial_state=None`
-  broadcast'ит per-sample состояние на все слоты. Один батч-прогон
-  эквивалентен B индивидуальным с общим протоколом; жёсткие
-  split-интеграторы (Rosenbrock/IMEX/Exponential) — только при B=1.
+  broadcast'ит per-sample состояние на все слоты. Общие для слотов —
+  длина T и ширина входных каналов; значения `t_sequence`/`inputs` и
+  начальные состояния могут различаться. Жёсткие split-интеграторы
+  (Rosenbrock/IMEX/Exponential) — только при B=1.
 
 ## Штраф за нестабильность: stability_penalty_weight
 
@@ -303,9 +304,11 @@ mass = tf.reduce_sum(state[0]) * pop.dV + state[1]  # ∫P dV + p_r
   используйте исполняемый паттерн `examples/example_physio_lif.py` —
   тот же прогон скомпилированным через `tf.function` циклом.
 - Используйте `EulerIntegrator` или `HeunIntegrator`: буфер задержки
-  `ν(t − τ_rp)` точен для Эйлера. Остальные схемы для этой модели не
-  предназначены; network-wide режим не поддержан (как у
-  `BrunelFokkerPlanck`).
+  `ν(t − τ_rp)` точен для Эйлера. PhysioLIF поддерживает оба режима —
+  `integration_mode='split'` и `'network'` — с этими двумя интеграторами;
+  BPTT и discrete adjoint работают в обоих. Остальные схемы для этой модели
+  не предназначены; общие ограничения network-режима (`stability_loss == 0`,
+  zero-order hold входов, поддержка интеграторов) перечислены выше.
 - В режиме `nmda_mode='mean'` (по умолчанию) в дрейф входит полный ток
   `I_syn` [uA/cm²], а `g_syn` не входит; Mg-блок NMDA вычисляется синапсом
   по `v_mean`. Режим `nmda_mode='grid'` вычитает `I_nmda_mean` и применяет

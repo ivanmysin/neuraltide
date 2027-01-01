@@ -656,7 +656,8 @@ class NetworkRNN(tf.keras.layers.Layer):
     (per-sample состояние broadcast'ится на B) до входа в скомпилированное
     ядро. Поддержан произвольный batch B ≥ 1: состояния [B, n], токи
     [B, n_post]; батч-прогон эквивалентен B индивидуальным прогонам с
-    одинаковым протоколом.
+    общей длиной T и шириной входных каналов (значения входов и начальных
+    состояний могут различаться по слотам).
 
     Args:
         jit_compile: если True, скан компилируется через XLA
@@ -1007,10 +1008,10 @@ class NetworkRNN(tf.keras.layers.Layer):
 
         all_rates = {}
         for name in self._graph.dynamic_population_names:
-            idx = self._pop_state_offsets[name]
-            stacked_r = all_pop_stacked[idx]
+            start, count = self.pop_state_offsets[name]
+            stacked_state = [all_pop_stacked[start + k] for k in range(count)]
             pop = self._graph._populations[name]
-            rate = pop.get_firing_rate([stacked_r])
+            rate = pop.get_firing_rate(stacked_state)
             all_rates[name] = tf.transpose(rate, [1, 0, 2])
 
         stability_loss = self._stability_penalty_weight * tf.reduce_mean(
@@ -1052,10 +1053,11 @@ class NetworkRNN(tf.keras.layers.Layer):
 
         Поддерживается произвольный batch B ≥ 1 (состояния [B, n], токи
         [B, n]): один батч-прогон эквивалентен B индивидуальным прогонам
-        с одинаковым протоколом; initial_state=None broadcast'ит
-        per-sample начальное состояние сети на все слоты батча. Все слоты
-        батча исполняют один и тот же протокол (t_sequence/inputs одни
-        на всех). InputPopulation внутри полного скана не поддержан.
+        с общей длиной протокола и шириной входов; initial_state=None
+        broadcast'ит per-sample начальное состояние сети на все слоты батча. Длина T и
+        ширина входных каналов общие для всех слотов; значения
+        t_sequence/inputs и начальные состояния могут различаться.
+        InputPopulation внутри полного скана не поддержан.
 
         Чанкинг длинных протоколов (chunk_length != None):
         горизонт T разбивается на ceil(T/chunk_length) сегментов, каждый
